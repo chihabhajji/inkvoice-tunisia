@@ -120,7 +120,18 @@ interface InvoiceListParams extends InvoiceFilterParams {
   order?: "asc" | "desc";
 }
 
+/**
+ * `bank_account_id` of an invoice that prints no bank details at all. Null is
+ * an invoice without an account of its own, which prints the ones in Settings.
+ */
+const NO_BANK_DETAILS = "none";
+
+/** The account as the API shows it, so that sending back what was read changes nothing. */
+const shownAccount = (row: { bank_account_id: string | null; bank_snapshot: string | null }) =>
+  !row.bank_account_id && row.bank_snapshot === "{}" ? NO_BANK_DETAILS : row.bank_account_id;
+
 interface CreateInvoiceData {
+  /** An account's id, "none" for no bank details, null for the ones in Settings. */
   bank_account_id?: string | null;
   customer_id: string;
   issue_date: string;
@@ -466,8 +477,9 @@ export function listInvoices(params: InvoiceListParams): PaginatedResponse<Invoi
   const tags = getTagsForItems(ids, "invoice");
   const open = openAmounts(ids);
   const copies = copyTotals(ids);
-  const taggedItems: InvoiceListItem[] = items.map(({ bank_snapshot: _snapshot, ...item }) => ({
+  const taggedItems: InvoiceListItem[] = items.map(({ bank_snapshot, ...item }) => ({
     ...withCustomFields(withWriteOff(item)),
+    bank_account_id: shownAccount({ ...item, bank_snapshot }),
     open_amount: open.get(item.id) ?? 0,
     copy_total: copies.get(item.id),
     tags: tags.get(item.id) ?? [],
@@ -550,11 +562,12 @@ export function getInvoice(id: string): InvoiceWithItems | null {
 
   const consolidation = getConsolidation(id) ?? undefined;
 
-  const { bank_snapshot: _snapshot, ...publicInvoice } = invoice as typeof invoice & {
+  const { bank_snapshot, ...publicInvoice } = invoice as typeof invoice & {
     bank_snapshot: string | null;
   };
   return {
     ...withCustomFields(withWriteOff(publicInvoice)),
+    bank_account_id: shownAccount({ ...publicInvoice, bank_snapshot }),
     markdown: Number(usesMarkdown(invoice)),
     payment_details: invoicePaymentDetails(id),
     items,
@@ -775,8 +788,10 @@ export function createInvoice(data: CreateInvoiceData): InvoiceWithItems {
   const id = db.transaction(() => {
     if (ownNumber) assertInvoiceNumberFree(ownNumber);
     const invoiceId = crypto.randomBytes(16).toString("hex");
-    const accountId =
-      data.bank_account_id === undefined
+    const noBankDetails = data.bank_account_id === NO_BANK_DETAILS;
+    const accountId = noBankDetails
+      ? null
+      : data.bank_account_id === undefined
         ? defaultAccount(data.currency || "USD")
         : data.bank_account_id;
     validateInvoiceAccount(accountId, data.currency || "USD");
@@ -875,7 +890,7 @@ export function createInvoice(data: CreateInvoiceData): InvoiceWithItems {
     ]);
     db.run("UPDATE invoices SET bank_account_id = ?, bank_snapshot = ? WHERE id = ?", [
       accountId,
-      data.bank_account_id === null ? "{}" : null,
+      noBankDetails ? "{}" : null,
       invoiceId,
     ]);
     return invoiceId;
@@ -923,8 +938,12 @@ export function updateInvoice(id: string, data: CreateInvoiceData): InvoiceWithI
   const previousAccount = db.query("SELECT bank_account_id FROM invoices WHERE id = ?").get(id) as {
     bank_account_id: string | null;
   };
-  const accountId =
-    data.bank_account_id === undefined ? previousAccount.bank_account_id : data.bank_account_id;
+  const noBankDetails = data.bank_account_id === NO_BANK_DETAILS;
+  const accountId = noBankDetails
+    ? null
+    : data.bank_account_id === undefined
+      ? previousAccount.bank_account_id
+      : data.bank_account_id;
   validateInvoiceAccount(accountId, data.currency || "USD");
   // The service date fields are replaced together: a body without any of them
   // keeps the stored ones (older clients and the mobile app do not send them),
@@ -1047,7 +1066,7 @@ export function updateInvoice(id: string, data: CreateInvoiceData): InvoiceWithI
     if (data.bank_account_id !== undefined)
       db.run("UPDATE invoices SET bank_account_id = ?, bank_snapshot = ? WHERE id = ?", [
         accountId,
-        accountId === null ? "{}" : null,
+        noBankDetails ? "{}" : null,
         id,
       ]);
   })();

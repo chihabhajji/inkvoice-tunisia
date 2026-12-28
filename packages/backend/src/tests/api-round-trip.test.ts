@@ -41,10 +41,7 @@ function lasting({ updated_at, items, ...record }: any) {
 /** Reads a record, sends it back unchanged and reads it again. */
 async function roundTrip(path: string) {
   const before = (await call("GET", path)).data;
-  // Fork: a PUT with `bank_account_id: null` means "no bank account at all", which
-  // a GET shows the same as "the default one", so the null is not sent back.
-  const { bank_account_id, ...unset } = before;
-  const put = await call("PUT", path, bank_account_id === null ? unset : before);
+  const put = await call("PUT", path, before);
   expect([put.status, put.error]).toEqual([200, undefined]);
   const after = (await call("GET", path)).data;
   expect(lasting(after)).toEqual(lasting(before));

@@ -1120,18 +1120,11 @@ function InvoiceForm({ onSave, onCreated }: Props & { onCreated: (id: string) =>
             />
             <FormField label={t("banking.receiving_account")} hint={t("banking.invoice_hint")}>
               <NativeSelect
-                value={
-                  form.bank_account_id === undefined ? "default" : form.bank_account_id || "none"
-                }
+                value={form.bank_account_id ?? "default"}
                 onChange={(e) =>
                   setForm((f) => ({
                     ...f,
-                    bank_account_id:
-                      e.target.value === "default"
-                        ? undefined
-                        : e.target.value === "none"
-                          ? null
-                          : e.target.value,
+                    bank_account_id: e.target.value === "default" ? undefined : e.target.value,
                   }))
                 }
               >
@@ -1144,6 +1137,7 @@ function InvoiceForm({ onSave, onCreated }: Props & { onCreated: (id: string) =>
                 </option>
                 <option value="none">{t("common.none")}</option>
                 {form.bank_account_id &&
+                  form.bank_account_id !== "none" &&
                   !bankAccounts.some((a) => a.id === form.bank_account_id) && (
                     <option value={form.bank_account_id}>{t("banking.unavailable_account")}</option>
                   )}

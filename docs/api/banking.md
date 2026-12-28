@@ -26,7 +26,7 @@ Reading directories requires `invoices:read`; writes require `settings:update`. 
 
 ## Invoice payment instructions
 
-Invoice create/update accepts optional `bank_account_id`. Creation without it selects the active matching-currency default, if any; otherwise it retains the legacy company-settings behavior. An explicit null selects no banking instructions. Omitting the field on an update preserves selection. Archived or mismatched-currency selections are rejected.
+Invoice create/update accepts optional `bank_account_id`. Creation without it selects the active matching-currency default, if any; otherwise it retains the legacy company-settings behavior. `"none"` selects no banking instructions, and is what such an invoice reads back. An explicit null selects no account, which retains the legacy company-settings behavior, so sending back an invoice as it was read changes nothing. Omitting the field on an update preserves selection. Archived or mismatched-currency selections are rejected.
 
 Only drafts can change selection. Issuance captures payment instructions in the same transaction as assigning the invoice number and marking it sent. `payment_details` on invoice detail responses, HTML/PDF output, and applicable QR payment instructions read that snapshot after issuance. Updating a bank/account does not rewrite issued documents. New, duplicated, consolidated, and recurring-generated invoices resolve the matching-currency default.
 
