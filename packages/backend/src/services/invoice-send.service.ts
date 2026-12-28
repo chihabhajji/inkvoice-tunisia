@@ -1,31 +1,89 @@
-import { formatCurrency } from "../utils/currency";
+import { formatCurrency, formatNumber } from "../utils/currency";
 import { formatDateStr } from "../utils/date";
-import { getEnv } from "../utils/env";
+import { parseAddressList } from "../utils/email-address";
+import { generateInvoiceNumber, isDraftNumber } from "../utils/invoice-number";
 import { logger } from "../utils/logger";
-import { isEmailConfigured, type MailResult, sendEmail } from "./email.service";
-import { invoiceDeliveryEmail } from "./email-templates";
+import { configuredPublicOrigin } from "../utils/public-origin";
+import { missingFields } from "./custom-fields.service";
+import { offerLine } from "./discount-offer";
+import {
+  isEmailConfigured,
+  type OutgoingEmail,
+  type SendEmailResult,
+  sendEmail,
+} from "./email.service";
+import {
+  creditNoteDeliveryEmail,
+  invoiceDeliveryEmail,
+  plainTextEmailHtml,
+} from "./email-templates";
+import { documentPdfFileName, htmlToPdf, isPdfRendererConfigured } from "./html-pdf.service";
 import * as invoiceService from "./invoice.service";
+import { getAttachmentContent, listCustomerFiles } from "./invoice-attachment.service";
+import { dispatchEvent } from "./outgoing-webhooks.service";
+import { renderInvoiceHtml } from "./pdf.service";
 import { getAllSettings } from "./settings.service";
 
 export interface SendInvoiceOptions {
+  /** Left out, the email goes to the invoice's `recipients`: the first as To, the others as CC. */
   to?: string;
+  /** Copy recipients, already checked (see `readCc`). */
   cc?: string[];
+  /** Hidden copy recipients, already checked (see `readBcc`). */
+  bcc?: string[];
   subject?: string;
+  /** A note the bundled template puts above the greeting. */
   message?: string;
+  /**
+   * The whole plain-text body, as edited in the send dialog. It takes the
+   * template's place, and `message` is left out.
+   */
+  body?: string;
+  /**
+   * The invoice number the send dialog showed: a draft's expected number. If
+   * sending assigns another, the edited subject and body get the real one.
+   */
+  previewNumber?: string;
   from?: string;
   replyTo?: string;
+  /**
+   * Attach the invoice as a PDF, made by the renderer PDF_RENDERER_URL names.
+   * Left out, it goes along, and a renderer failure only drops it. Asked for with true, a failure stops the send.
+   */
+  attachPdf?: boolean;
+  /**
+   * The invoice's files to send along, by id. Left out, every file for the
+   * customer goes; an internal one never does, not even when it is named.
+   */
+  attachmentIds?: string[];
   /** Request origin when there is one. The scheduler has no request. */
   origin?: string;
 }
 
 export type SendInvoiceResult =
-  | Extract<MailResult, { success: true }>
+  | Extract<SendEmailResult, { success: true }>
   | {
       success: false;
       error: string;
       status: 400 | 404 | 502;
       delivery_state?: "failed" | "unknown";
+      code?: "PDF_RENDER_FAILED" | "ATTACHMENT_NOT_FOUND";
     };
+
+/**
+ * The global BCC list from Settings > Email (`email_bcc`). Saving checks it, so
+ * a part that is no address came in another way: only that part is left out.
+ */
+export function globalBcc(): string[] {
+  const parts = (getAllSettings().email_bcc ?? "").split(/[\s,;]+/);
+  return parts.flatMap((part) => parseAddressList(part) ?? []);
+}
+
+/** The BCC list a send asks for, plus the global one, without repeats. */
+export function bccForSend(requested: string[] = []): string[] | undefined {
+  const merged = parseAddressList([...requested, ...globalBcc()].join(",")) ?? requested;
+  return merged.length ? merged : undefined;
+}
 
 /**
  * Public origin for share links. A live request's origin wins, otherwise fall
@@ -33,7 +91,132 @@ export type SendInvoiceResult =
  */
 export function resolvePublicOrigin(requestOrigin?: string): string {
   if (requestOrigin) return requestOrigin;
-  return getEnv().PUBLIC_BASE_URL || "";
+  return configuredPublicOrigin();
+}
+
+/** A subject as one line: a line break can't start another header. */
+export function oneLine(value: string): string {
+  return value.replace(/[\r\n]+/g, " ").trim();
+}
+
+/** Replace `from` with `to` where it stands alone, not inside a longer number or word. */
+function replaceNumber(text: string, from: string, to: string): string {
+  const escaped = from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return text.replace(new RegExp(`(?<![\\w-])${escaped}(?![\\w-])`, "g"), to);
+}
+
+/**
+ * How an email about a document writes its amounts and dates, and the language
+ * it is in: the document's, else the customer's, else the workspace's. Without
+ * a language of their own, amounts follow the workspace's number format.
+ */
+export function emailFormats(
+  doc: { currency: string; locale?: string | null; customer?: { language?: string | null } | null },
+  settings: Record<string, string>,
+) {
+  const own = doc.locale || doc.customer?.language || undefined;
+  const locale = own || settings.locale || undefined;
+  const numberFormat = settings.number_format || undefined;
+  const numbers = own || (numberFormat ? undefined : locale);
+  return {
+    locale,
+    money: (amount: number) => formatCurrency(amount, doc.currency, numberFormat, numbers),
+    number: (value: number) => formatNumber(value, numberFormat, numbers),
+    date: (day: string) => formatDateStr(day, settings.date_format || undefined, locale),
+  };
+}
+
+type Invoice = NonNullable<ReturnType<typeof invoiceService.getInvoice>>;
+
+function deliveryEmail(
+  invoice: Invoice,
+  number: string,
+  publicUrl: string | null,
+  settings: Record<string, string>,
+  message?: string,
+) {
+  const formats = emailFormats(invoice, settings);
+  const { locale, money, date } = formats;
+  const shared = {
+    company_name: settings.company_name || "Inkvoice",
+    customer_name: invoice.customer?.name || null,
+    total: money(invoice.total),
+    currency: invoice.currency,
+    public_url: publicUrl,
+    custom_message: message,
+    locale,
+  };
+  if (invoice.type === "credit_note") {
+    const corrected = invoiceService.correctedInvoice(invoice.reference_invoice_id);
+    const from = corrected?.issue_date ? ` (${date(corrected.issue_date)})` : "";
+    return creditNoteDeliveryEmail({
+      ...shared,
+      credit_note_number: number,
+      corrected_invoice: corrected && `${corrected.number}${from}`,
+    });
+  }
+  return invoiceDeliveryEmail({
+    ...shared,
+    invoice_number: number,
+    due_date: invoice.due_date ? date(invoice.due_date) : null,
+    early_payment_offer: offerLine(invoice.id, locale, formats),
+    paid: invoice.status === "paid",
+  });
+}
+
+export interface InvoiceEmailDraft {
+  /** The number the email shows: for a draft, the number sending will give it. */
+  number: string;
+  subject: string;
+  /** The plain-text body. */
+  body: string;
+  /** The invoice as a PDF, when a renderer is set up; null when the email can't carry one. */
+  pdf_file: { name: string } | null;
+  /** The invoice's files for the customer. All go along unless the send names some. */
+  files: { id: string; name: string; size: number }[];
+  /** The global BCC setting the send will add; empty when none is set. */
+  global_bcc: string[];
+  /** The labels of required custom fields that are still empty. */
+  missing_fields: string[];
+}
+
+/**
+ * The email the send dialog starts from, as it would go out now. Nothing is
+ * sent or published. An invoice with no share token gets one, so the text
+ * shows the link the email will carry.
+ */
+export function invoiceEmailDraft(
+  invoiceId: string,
+  requestOrigin?: string,
+): InvoiceEmailDraft | null {
+  const invoice = invoiceService.getInvoice(invoiceId);
+  if (!invoice || invoice.deleted_at) return null;
+  const settings = getAllSettings();
+
+  const number = isDraftNumber(invoice.invoice_number)
+    ? generateInvoiceNumber(invoice.customer?.name ?? null)
+    : invoice.invoice_number;
+  // Sending publishes a draft or a shareable invoice; others keep what they have.
+  const publishes =
+    invoice.status === "draft" || invoiceService.SHAREABLE_STATUSES.includes(invoice.status);
+  const token = publishes ? invoiceService.ensureShareToken(invoice.id) : invoice.share_token;
+  const origin = resolvePublicOrigin(requestOrigin);
+  const publicUrl = token && origin ? `${origin}/public/invoice/${token}` : null;
+  const email = deliveryEmail(invoice, number, publicUrl, settings);
+
+  return {
+    number,
+    subject: email.subject,
+    body: email.text,
+    pdf_file: isPdfRendererConfigured() ? { name: documentPdfFileName(number) } : null,
+    files: listCustomerFiles(invoice.id).map(({ id, file_name, size }) => ({
+      id,
+      name: file_name,
+      size,
+    })),
+    global_bcc: globalBcc(),
+    missing_fields: missingFields("invoice", invoice.id),
+  };
 }
 
 export async function sendInvoiceEmail(
@@ -45,14 +228,32 @@ export async function sendInvoiceEmail(
   }
 
   const invoice = invoiceService.getInvoice(invoiceId);
-  if (!invoice) return { success: false, error: "Invoice not found", status: 404 };
+  if (!invoice || invoice.deleted_at) {
+    return { success: false, error: "Invoice not found", status: 404 };
+  }
 
-  const customerEmail = opts.to || invoice.customer?.email;
-  if (!customerEmail) {
-    return { success: false, error: "No recipient email address", status: 400 };
+  const [to, ...others] = opts.to ? [opts.to] : invoice.recipients;
+  if (!to) return { success: false, error: "No recipient email address", status: 400 };
+
+  // Checked before anything changes: a draft gets its number below.
+  const files = listCustomerFiles(invoice.id);
+  if (opts.attachmentIds?.some((id) => !files.some((file) => file.id === id))) {
+    return {
+      success: false,
+      error: "A chosen file is not one of the invoice's files for the customer",
+      status: 400,
+      code: "ATTACHMENT_NOT_FOUND",
+    };
   }
 
   const finalised = invoiceService.finaliseForSending(invoice.id) ?? invoice;
+  const number = finalised.invoice_number;
+  // The dialog showed a draft's expected number; if another invoice took it
+  // meanwhile, text typed around it gets the number this one really has.
+  const withNumber = (text: string) =>
+    isDraftNumber(invoice.invoice_number) && opts.previewNumber && opts.previewNumber !== number
+      ? replaceNumber(text, opts.previewNumber, number)
+      : text;
 
   const settings = getAllSettings();
   const origin = resolvePublicOrigin(opts.origin);
@@ -70,31 +271,30 @@ export async function sendInvoiceEmail(
   const publicUrl =
     finalised.share_token && origin ? `${origin}/public/invoice/${finalised.share_token}` : null;
 
-  const localeOverride = finalised.locale || finalised.customer?.language || undefined;
-  const numberFormat = settings.number_format || undefined;
-  const dateFormat = settings.date_format || undefined;
+  const email = deliveryEmail(finalised, number, publicUrl, settings, opts.message);
+  const subject = oneLine(opts.subject || "");
+  const body = opts.body?.trim() ? withNumber(opts.body.trim()) : null;
 
-  const email = invoiceDeliveryEmail({
-    company_name: settings.company_name || "Inkvoice",
-    customer_name: finalised.customer?.name || "Customer",
-    invoice_number: finalised.invoice_number,
-    total: formatCurrency(finalised.total, finalised.currency, numberFormat, localeOverride),
-    currency: finalised.currency,
-    due_date: finalised.due_date
-      ? formatDateStr(finalised.due_date, dateFormat, localeOverride)
-      : null,
-    public_url: publicUrl,
-    custom_message: opts.message,
-  });
+  const brought = await invoiceAttachments(finalised.id, number, settings, opts);
+  if (!brought) {
+    return {
+      success: false,
+      error: "The invoice PDF could not be made",
+      status: 502,
+      code: "PDF_RENDER_FAILED",
+    };
+  }
 
   const result = await sendEmail({
-    to: customerEmail,
-    cc: opts.cc,
-    subject: opts.subject || email.subject,
-    html: email.html,
-    text: email.text,
+    to,
+    cc: [...new Set([...others, ...(opts.cc ?? [])])],
+    bcc: bccForSend(opts.bcc),
+    subject: subject ? withNumber(subject) : email.subject,
+    html: body ? plainTextEmailHtml(body, email.lang) : email.html,
+    text: body ?? email.text,
     from: opts.from?.trim() || undefined,
     replyTo: opts.replyTo?.trim() || undefined,
+    attachments: brought.attachments,
   });
 
   if (!result.success) {
@@ -107,5 +307,76 @@ export async function sendInvoiceEmail(
     return { success: false, error: msg, status, delivery_state: result.delivery_state };
   }
 
+  void dispatchEvent("invoice.sent", {
+    invoice_id: finalised.id,
+    invoice_number: number,
+    customer_name: (finalised as { customer_name?: string }).customer_name ?? null,
+  });
   return result;
+}
+
+/** What an email that brings the invoice carries. */
+export interface InvoiceAttachments {
+  attachments: NonNullable<OutgoingEmail["attachments"]>;
+  /** Whether the invoice itself is among them, as a PDF or an e-invoice. */
+  withInvoice: boolean;
+}
+
+/** `name`, or "name (2)" and so on when another attachment of the email has it. */
+function uniqueName(name: string, taken: string[]): string {
+  const used = new Set(taken.map((other) => other.toLowerCase()));
+  const dot = name.lastIndexOf(".");
+  let unique = name;
+  for (let n = 2; used.has(unique.toLowerCase()); n++) {
+    unique = `${name.slice(0, dot)} (${n})${name.slice(dot)}`;
+  }
+  return unique;
+}
+
+/**
+ * The files an email brings the invoice in: the PDF when a renderer is set up,
+ * and after it the invoice's files for the customer. Null when a PDF asked for with `attachPdf` could not
+ * be made; any other failure only leaves a file out.
+ */
+export async function invoiceAttachments(
+  invoiceId: string,
+  number: string,
+  settings: Record<string, string>,
+  opts: Pick<SendInvoiceOptions, "attachPdf" | "attachmentIds">,
+): Promise<InvoiceAttachments | null> {
+  // Read before the waits below, so that the email has what was there to choose.
+  const files = listCustomerFiles(invoiceId)
+    .filter((file) => opts.attachmentIds?.includes(file.id) ?? true)
+    .flatMap((file) => getAttachmentContent(invoiceId, file.id, { forCustomer: true }) ?? []);
+
+  const attachments: NonNullable<OutgoingEmail["attachments"]> = [];
+  // The invoice as its template prints it. By default it goes along.
+  const wantPdf = opts.attachPdf ?? true;
+  if (wantPdf && isPdfRendererConfigured()) {
+    try {
+      const html = renderInvoiceHtml(invoiceId);
+      if (!html) throw new Error("No template to print the invoice with");
+      attachments.unshift({
+        filename: documentPdfFileName(number),
+        content: await htmlToPdf(html),
+        contentType: "application/pdf",
+      });
+    } catch (err) {
+      logger.warn({ err, invoiceId }, "The invoice PDF could not be made");
+      if (opts.attachPdf) return null;
+    }
+  }
+
+  const withInvoice = attachments.length > 0;
+  for (const file of files) {
+    attachments.push({
+      filename: uniqueName(
+        file.file_name,
+        attachments.map((attachment) => attachment.filename),
+      ),
+      content: file.content,
+      contentType: file.content_type,
+    });
+  }
+  return { attachments, withInvoice };
 }

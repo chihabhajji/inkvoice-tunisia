@@ -1,5 +1,3 @@
-import { logger } from "./logger";
-
 export interface Env {
   ADMIN_USER: string;
   ADMIN_PASS: string;
@@ -15,6 +13,7 @@ export interface Env {
   RATE_LIMIT_WINDOW: number;
   DEMO_MODE: boolean;
   DEMO_RESET_INTERVAL: number;
+  UPDATE_CHECK: boolean;
   ALLOWED_ORIGINS: string[];
   SMTP_HOST: string;
   SMTP_PORT: number;
@@ -42,7 +41,47 @@ export interface Env {
   OIDC_ENABLED: boolean;
   /** Days a mobile device session stays valid without use (sliding). */
   DEVICE_SESSION_IDLE_DAYS: number;
+  /**
+   * Which forwarding headers decide a client's address (rate limits, device
+   * sessions). "private" (default): X-Forwarded-For, but only when the
+   * connection comes from a loopback or private-network address, such as a
+   * reverse proxy on the same host or Docker network. "true": X-Forwarded-For
+   * from any peer. "false": never; the socket address only. "cloudflare":
+   * CF-Connecting-IP, for an origin that only Cloudflare can reach.
+   * "x-real-ip": X-Real-IP, from a local peer as with "private", for a host
+   * such as Railway that sets it itself and adds a hop of its own to
+   * X-Forwarded-For.
+   */
+  TRUST_PROXY: TrustProxyMode;
+  /**
+   * A service that turns HTML into PDF, such as Gotenberg or Browserless. Set,
+   * invoice and quote emails can carry the document as a PDF. Empty: no PDFs.
+   */
+  PDF_RENDERER_URL: string;
+  /** Which API PDF_RENDERER_URL speaks: "gotenberg" (default) or "browserless". */
+  PDF_RENDERER: PdfRendererKind;
 }
+
+export type TrustProxyMode = "private" | "true" | "false" | "cloudflare" | "x-real-ip";
+
+const TRUST_PROXY_MODES: TrustProxyMode[] = ["private", "true", "false", "cloudflare", "x-real-ip"];
+
+export type PdfRendererKind = "gotenberg" | "browserless";
+
+const PDF_RENDERERS: PdfRendererKind[] = ["gotenberg", "browserless"];
+
+/**
+ * Whether the built-in fallbacks (a dev JWT key, the admin/changeme login) may
+ * apply. Only for `bun run dev` (NODE_ENV=development) and `bun test`
+ * (NODE_ENV=test); every other start, including a bare `bun run start`, has
+ * to be configured.
+ */
+export function allowsDevDefaults(): boolean {
+  return process.env.NODE_ENV === "development" || process.env.NODE_ENV === "test";
+}
+
+/** The password the first admin gets when ADMIN_PASS is not set. */
+export const DEFAULT_ADMIN_PASS = "changeme";
 
 /**
  * Well-known throwaway credentials for public demo instances. A visitor has to
@@ -58,8 +97,21 @@ export function resetEnvCache(): void {
   cachedEnv = null;
 }
 
+/**
+ * Docker Compose reads `SMTP_HOST=   # SMTP server hostname` as the value
+ * "# SMTP server hostname", and `.env.example` had such lines up to 0.7.1. A
+ * value that is only a comment counts as not set, above all for JWT_SECRET:
+ * everybody can read that comment.
+ */
+function dropComments(): void {
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value?.startsWith("# ")) delete process.env[name];
+  }
+}
+
 export function getEnv(): Env {
   if (cachedEnv) return cachedEnv;
+  dropComments();
 
   // Read up front: properties below can't see their siblings mid-literal, and
   // DEMO_MODE changes what the admin defaults are.
@@ -73,15 +125,19 @@ export function getEnv(): Env {
       // production warning would just be noise. A demo that sets a password
       // still gets warned if it's a known-weak one.
       if (demoMode && !pass) return DEMO_ADMIN_PASS;
-      if (!pass || pass === "changeme") {
-        logger.warn("WARNING: Using default admin password. Set ADMIN_PASS for production.");
-      }
-      return pass || "changeme";
+      // Only ever used when the first admin is created. seed() refuses the
+      // default outside development and tests, and on later boots warns about
+      // an admin who still signs in with it, so no warning is needed here.
+      return pass || DEFAULT_ADMIN_PASS;
     })(),
     JWT_SECRET: (() => {
       const secret = process.env.JWT_SECRET;
-      if (!secret && process.env.NODE_ENV === "production") {
-        throw new Error("FATAL: JWT_SECRET environment variable must be set in production");
+      // The fallback key is in the public source, so anyone could sign a
+      // session with it. Only a dev server or the test runner may use it.
+      if (!secret && !allowsDevDefaults()) {
+        throw new Error(
+          "FATAL: JWT_SECRET environment variable must be set (generate one with: openssl rand -base64 48)",
+        );
       }
       if (secret && secret.length < 32) {
         throw new Error("FATAL: JWT_SECRET must be at least 32 characters");
@@ -91,7 +147,8 @@ export function getEnv(): Env {
     DATABASE_PATH: process.env.DATABASE_PATH || "./data/invoice.db",
     PORT: parseInt(process.env.PORT || "3000", 10),
     HOST: process.env.HOST || "0.0.0.0",
-    SESSION_TTL: parseInt(process.env.SESSION_TTL || "3600", 10),
+    // Hono refuses a cookie of more than 400 days, so with a longer one nobody could sign in.
+    SESSION_TTL: Math.min(parseInt(process.env.SESSION_TTL || "3600", 10), 400 * 86400),
     COOKIE_SECURE: process.env.COOKIE_SECURE !== "false",
     ENABLE_HSTS: process.env.ENABLE_HSTS === "true",
     RATE_LIMIT_ENABLED: process.env.RATE_LIMIT_ENABLED !== "false",
@@ -99,6 +156,7 @@ export function getEnv(): Env {
     RATE_LIMIT_WINDOW: parseInt(process.env.RATE_LIMIT_WINDOW || "900", 10),
     DEMO_MODE: demoMode,
     DEMO_RESET_INTERVAL: parseInt(process.env.DEMO_RESET_INTERVAL || "86400000", 10),
+    UPDATE_CHECK: process.env.UPDATE_CHECK !== "false",
     ALLOWED_ORIGINS: (process.env.ALLOWED_ORIGINS || "http://localhost:5173,http://localhost:3000")
       .split(",")
       .map((s) => s.trim()),
@@ -159,6 +217,34 @@ export function getEnv(): Env {
     DEVICE_SESSION_IDLE_DAYS: (() => {
       const days = parseInt(process.env.DEVICE_SESSION_IDLE_DAYS || "90", 10);
       return Number.isFinite(days) && days > 0 ? days : 90;
+    })(),
+    TRUST_PROXY: (() => {
+      const raw = (process.env.TRUST_PROXY || "private").trim().toLowerCase();
+      if (!TRUST_PROXY_MODES.includes(raw as TrustProxyMode)) {
+        throw new Error(`FATAL: TRUST_PROXY must be one of ${TRUST_PROXY_MODES.join(", ")}`);
+      }
+      return raw as TrustProxyMode;
+    })(),
+    PDF_RENDERER_URL: (() => {
+      const raw = (process.env.PDF_RENDERER_URL || "").trim();
+      if (!raw) return "";
+      let parsed: URL;
+      try {
+        parsed = new URL(raw);
+      } catch {
+        throw new Error("FATAL: PDF_RENDERER_URL must be a valid URL");
+      }
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new Error("FATAL: PDF_RENDERER_URL must use http or https");
+      }
+      return raw;
+    })(),
+    PDF_RENDERER: (() => {
+      const raw = (process.env.PDF_RENDERER || "gotenberg").trim().toLowerCase();
+      if (!PDF_RENDERERS.includes(raw as PdfRendererKind)) {
+        throw new Error(`FATAL: PDF_RENDERER must be one of ${PDF_RENDERERS.join(", ")}`);
+      }
+      return raw as PdfRendererKind;
     })(),
   };
 

@@ -14,6 +14,9 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { builtinCategoriesFirst, useCategoryLabel } from "@/hooks/use-category-label";
+import { required, useFormValidation } from "@/hooks/use-form-validation";
+import { builtinUnitsFirst, useUnitLabel } from "@/hooks/use-unit-label";
 import { useTranslation } from "@/i18n";
 import { formatApiError } from "@/lib/format-api-error";
 
@@ -22,6 +25,8 @@ type Unit = { id: string; name: string; symbol: string | null; is_builtin: numbe
 
 export default function ProductSettings() {
   const { t } = useTranslation();
+  const categoryLabel = useCategoryLabel();
+  const unitLabel = useUnitLabel();
   const [categories, setCategories] = useState<Category[]>([]);
   const [units, setUnits] = useState<Unit[]>([]);
 
@@ -41,6 +46,13 @@ export default function ProductSettings() {
   const [formSymbol, setFormSymbol] = useState("");
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const nameLabel =
+    editDialog.type === "category"
+      ? t("product_settings.category_name")
+      : t("product_settings.unit_name");
+  const check = useFormValidation<{ name: string }>({
+    name: [required(t("validation.required", { field: nameLabel }))],
+  });
 
   const fetchCategories = useCallback(async () => {
     const res = await api.listProductCategories();
@@ -60,17 +72,19 @@ export default function ProductSettings() {
   const openCreate = (type: "category" | "unit") => {
     setFormName("");
     setFormSymbol("");
+    check.clearErrors();
     setEditDialog({ open: true, type, item: null });
   };
 
   const openEdit = (type: "category" | "unit", item: Category | Unit) => {
     setFormName(item.name);
     setFormSymbol(type === "unit" ? (item as Unit).symbol || "" : "");
+    check.clearErrors();
     setEditDialog({ open: true, type, item });
   };
 
   const handleSave = async () => {
-    if (!formName.trim()) return;
+    if (!check.validateAll({ name: formName.trim() })) return;
     setSaving(true);
     try {
       const isEdit = editDialog.item !== null;
@@ -145,37 +159,44 @@ export default function ProductSettings() {
           </Button>
         </div>
         <div className="divide-y rounded-xl border bg-card">
-          {categories.map((cat) => (
-            <div key={cat.id} className="flex items-center justify-between px-4 py-3">
-              <div className="min-w-0">
-                <div className="font-medium">
-                  {cat.name.charAt(0).toUpperCase() + cat.name.slice(1)}
+          {builtinCategoriesFirst(categories.map((c) => c.name)).map((name) => {
+            const cat = categories.find((c) => c.name === name) as Category;
+            return (
+              <div key={cat.id} className="flex items-center justify-between px-4 py-3">
+                <div className="min-w-0">
+                  <div className="font-medium">{categoryLabel(cat.name)}</div>
+                  <div className="text-sm text-muted-foreground flex items-center gap-2">
+                    {cat.name}
+                    {cat.is_builtin === 1 && (
+                      <Badge variant="secondary" className="text-xs">
+                        {t("product_settings.builtin")}
+                      </Badge>
+                    )}
+                  </div>
                 </div>
-                <div className="text-sm text-muted-foreground flex items-center gap-2">
-                  {cat.name}
-                  {cat.is_builtin === 1 && (
-                    <Badge variant="secondary" className="text-xs">
-                      {t("product_settings.builtin")}
-                    </Badge>
-                  )}
-                </div>
-              </div>
-              <div className="flex items-center gap-1">
-                <Button variant="ghost" size="icon-xs" onClick={() => openEdit("category", cat)}>
-                  <Pencil className="h-3.5 w-3.5" />
-                </Button>
-                {cat.is_builtin !== 1 && (
+                <div className="flex items-center gap-1">
                   <Button
                     variant="ghost"
                     size="icon-xs"
-                    onClick={() => setDeleteConfirm({ open: true, type: "category", id: cat.id })}
+                    onClick={() => openEdit("category", cat)}
+                    aria-label={t("common.edit")}
                   >
-                    <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                    <Pencil className="h-3.5 w-3.5" />
                   </Button>
-                )}
+                  {cat.is_builtin !== 1 && (
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      onClick={() => setDeleteConfirm({ open: true, type: "category", id: cat.id })}
+                      aria-label={t("common.delete")}
+                    >
+                      <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                    </Button>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 
@@ -189,37 +210,44 @@ export default function ProductSettings() {
           </Button>
         </div>
         <div className="divide-y rounded-xl border bg-card">
-          {units.map((unit) => (
-            <div key={unit.id} className="flex items-center justify-between px-4 py-3">
-              <div className="min-w-0">
-                <div className="font-medium">
-                  {unit.name.charAt(0).toUpperCase() + unit.name.slice(1)}
+          {builtinUnitsFirst(units.map((u) => u.name)).map((name) => {
+            const unit = units.find((u) => u.name === name) as Unit;
+            return (
+              <div key={unit.id} className="flex items-center justify-between px-4 py-3">
+                <div className="min-w-0">
+                  <div className="font-medium">{unitLabel(unit.name)}</div>
+                  <div className="text-sm text-muted-foreground flex items-center gap-2">
+                    {unit.symbol || unit.name}
+                    {unit.is_builtin === 1 && (
+                      <Badge variant="secondary" className="text-xs">
+                        {t("product_settings.builtin")}
+                      </Badge>
+                    )}
+                  </div>
                 </div>
-                <div className="text-sm text-muted-foreground flex items-center gap-2">
-                  {unit.symbol || unit.name}
-                  {unit.is_builtin === 1 && (
-                    <Badge variant="secondary" className="text-xs">
-                      {t("product_settings.builtin")}
-                    </Badge>
-                  )}
-                </div>
-              </div>
-              <div className="flex items-center gap-1">
-                <Button variant="ghost" size="icon-xs" onClick={() => openEdit("unit", unit)}>
-                  <Pencil className="h-3.5 w-3.5" />
-                </Button>
-                {unit.is_builtin !== 1 && (
+                <div className="flex items-center gap-1">
                   <Button
                     variant="ghost"
                     size="icon-xs"
-                    onClick={() => setDeleteConfirm({ open: true, type: "unit", id: unit.id })}
+                    onClick={() => openEdit("unit", unit)}
+                    aria-label={t("common.edit")}
                   >
-                    <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                    <Pencil className="h-3.5 w-3.5" />
                   </Button>
-                )}
+                  {unit.is_builtin !== 1 && (
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      onClick={() => setDeleteConfirm({ open: true, type: "unit", id: unit.id })}
+                      aria-label={t("common.delete")}
+                    >
+                      <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                    </Button>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 
@@ -249,15 +277,15 @@ export default function ProductSettings() {
             }}
             className="space-y-4"
           >
-            <FormField
-              label={
-                editDialog.type === "category"
-                  ? t("product_settings.category_name")
-                  : t("product_settings.unit_name")
-              }
-              required
-            >
-              <Input value={formName} onChange={(e) => setFormName(e.target.value)} autoFocus />
+            <FormField label={nameLabel} error={check.getError("name")} required>
+              <Input
+                value={formName}
+                onChange={(e) => {
+                  setFormName(e.target.value);
+                  check.onChange("name", { name: e.target.value.trim() });
+                }}
+                autoFocus
+              />
             </FormField>
             {editDialog.type === "unit" && (
               <FormField
@@ -272,7 +300,15 @@ export default function ProductSettings() {
               </FormField>
             )}
             <DialogFooter>
-              <Button type="submit" disabled={saving || !formName.trim()}>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setEditDialog({ open: false, type: "category", item: null })}
+                disabled={saving}
+              >
+                {t("common.cancel")}
+              </Button>
+              <Button type="submit" disabled={saving}>
                 {saving ? t("common.saving") : t("common.save")}
               </Button>
             </DialogFooter>

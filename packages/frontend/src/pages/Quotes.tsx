@@ -1,62 +1,128 @@
-import { FileText, Plus, Search } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { FileText, Plus, ReceiptText, SearchX } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { api } from "@/api/client";
-import { DateRangeFilter } from "@/components/shared/DateRangeFilter";
+import { api, type QuoteCounts, type QuoteStatus } from "@/api/client";
+import { QUOTE_KIND_TITLES, QuoteKindFilter } from "@/components/quotes/QuoteKindFilter";
+import { QuoteStatusBadge } from "@/components/quotes/QuoteStatus";
+import { DateRangeFilter, useDateRangeLabel } from "@/components/shared/DateRangeFilter";
 import { EmptyState } from "@/components/shared/EmptyState";
+import { FilterChip } from "@/components/shared/FilterChip";
+import {
+  FilterChipsBar,
+  ListToolbar,
+  PageAction,
+  PageHeader,
+  PageLinkAction,
+  SearchField,
+} from "@/components/shared/ListPage";
+import { OverflowTabsList } from "@/components/shared/OverflowTabsList";
+import { MAIN_COLUMN, PhoneLine, WIDE_ONLY, WRAPPED } from "@/components/shared/PhoneRow";
+import { TagsFilter } from "@/components/shared/TagsFilter";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHeader, TableRow } from "@/components/ui/table";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tabs } from "@/components/ui/tabs";
 import { useCan } from "@/hooks/use-can";
+import { useListAddress } from "@/hooks/use-list-address";
 import { useNewEntityShortcut } from "@/hooks/use-new-entity-shortcut";
+import { useFormatCount, usePlural } from "@/hooks/use-plural";
 import { useTranslation } from "@/i18n";
 import { consumeRowHighlight } from "@/lib/highlight-row";
+import { changeListAddress } from "@/lib/list-address";
+import { pageWithRows } from "@/lib/list-page";
+import { type QuoteKind, quoteFormPath, quoteWords } from "@/lib/quote-kind";
 import { cn, formatCurrency, formatDate } from "@/lib/utils";
 
-const QUOTE_STATUS_COLORS: Record<string, string> = {
-  draft: "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300",
-  sent: "bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400",
-  accepted: "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400",
-  rejected: "bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400",
-  expired: "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400",
-  converted: "bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400",
-};
+// The status tabs. When the row runs short, Sent (the quotes waiting on an
+// answer) keeps its place first.
+const STATUS_TABS: { value: QuoteStatus | "all"; labelKey: string; priority: number }[] = [
+  { value: "all", labelKey: "quotes.tab_all", priority: 0 },
+  { value: "draft", labelKey: "quotes.tab_draft", priority: 2 },
+  { value: "sent", labelKey: "quotes.tab_sent", priority: 1 },
+  { value: "accepted", labelKey: "quotes.tab_accepted", priority: 3 },
+  { value: "rejected", labelKey: "quotes.tab_rejected", priority: 4 },
+  { value: "expired", labelKey: "quotes.tab_expired", priority: 5 },
+  { value: "converted", labelKey: "quotes.tab_converted", priority: 6 },
+];
+const QUOTE_TAB_SEGMENTS = new Set<string>(STATUS_TABS.map((tab) => tab.value));
 
-const QUOTE_TAB_SEGMENTS = new Set(["all", "draft", "sent", "accepted", "rejected", "converted"]);
+/** The list filters other than status, as query parameters. */
+function filterParams(
+  search: string,
+  kind: QuoteKind | null,
+  dateRange: { from?: string; to?: string },
+  tags: string[],
+) {
+  // Without a kind the server leaves the pro forma invoices out.
+  const params: Record<string, string> = { kind: kind ?? "all" };
+  if (search) params.search = search;
+  if (dateRange.from) params.from = dateRange.from;
+  if (dateRange.to) params.to = dateRange.to;
+  if (tags.length > 0) params.tags = tags.join(",");
+  return params;
+}
 
 export default function Quotes() {
   const { t } = useTranslation();
+  const plural = usePlural();
+  const formatCount = useFormatCount();
   const [quotes, setQuotes] = useState<any[]>([]);
   const [total, setTotal] = useState(0);
-  const [page, setPage] = useState(1);
-  const [search, setSearch] = useState("");
-  const [dateRange, setDateRange] = useState<{ from?: string; to?: string }>({});
+  // The status tab the rows on screen belong to.
+  const [loadedView, setLoadedView] = useState<string | null>(null);
+  const [counts, setCounts] = useState<QuoteCounts | null>(null);
+  const { query, page, search, kind, dateRange, tags, change } = useListAddress();
+  const [tagSuggestions, setTagSuggestions] = useState<string[]>([]);
   const navigate = useNavigate();
   const { id } = useParams<{ id: string }>();
   const statusFilter = id && QUOTE_TAB_SEGMENTS.has(id) ? id : "all";
 
+  // Typing in the search sends a request per key; only the latest one may land.
+  const listRequest = useRef(0);
   const fetchQuotes = useCallback(async () => {
-    const params: Record<string, string> = { page: String(page), limit: "20" };
-    if (search) params.search = search;
+    const request = ++listRequest.current;
+    const params: Record<string, string> = {
+      page: String(page),
+      limit: "20",
+      ...filterParams(search, kind, dateRange, tags),
+    };
     if (statusFilter !== "all") params.status = statusFilter;
-    if (dateRange.from) params.from = dateRange.from;
-    if (dateRange.to) params.to = dateRange.to;
     const res = await api.listQuotes(params);
+    if (request !== listRequest.current) return;
+    const shownPage = pageWithRows(page, res.data);
+    if (shownPage !== page) return change({ page: shownPage });
     setQuotes(res.data.items);
     setTotal(res.data.total);
-  }, [page, search, statusFilter, dateRange]);
+    setLoadedView(statusFilter);
+  }, [page, search, kind, statusFilter, dateRange, tags, change]);
 
   useEffect(() => {
     fetchQuotes();
+    // An answer that arrives after the list was left must not change the address.
+    return () => {
+      listRequest.current++;
+    };
   }, [fetchQuotes]);
 
-  // Reset to page 1 whenever the route segment changes.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: id triggers the effect intentionally
+  // The tab numbers follow the other filters, not the tab itself.
   useEffect(() => {
-    setPage(1);
-  }, [id]);
+    let cancelled = false;
+    api
+      .getQuoteCounts(filterParams(search, kind, dateRange, tags))
+      .then((res) => {
+        if (!cancelled) setCounts(res.data);
+      })
+      .catch(() => {
+        // The tabs work without numbers.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [search, kind, dateRange, tags]);
+
+  useEffect(() => {
+    api.listTags().then((r) => setTagSuggestions(r.data.map((tag) => tag.name)));
+  }, []);
 
   const [highlightId, setHighlightId] = useState<string | null>(null);
   useEffect(() => {
@@ -74,93 +140,216 @@ export default function Quotes() {
     }
   }, [id, navigate]);
 
+  const { label: dateLabel, active: dateActive } = useDateRangeLabel(dateRange);
+
   const totalPages = Math.ceil(total / 20);
 
   // Quotes are covered by the invoices permission.
   const canCreate = useCan()("invoices", "create");
   useNewEntityShortcut(() => navigate("/quotes/new"), canCreate);
 
+  const hasFilters = dateActive || tags.length > 0 || !!search || kind !== null;
+  // Until this tab's rows arrive, the total on screen is the last tab's.
+  const loaded = loadedView === statusFilter;
+  const clearFilters = () => {
+    change({ search: "", kind: null, from: undefined, to: undefined, tags: [] });
+  };
+  // Another tab keeps the search and the filters, and starts on page 1.
+  const openTab = (tab: string) => {
+    const filters = changeListAddress(query, {});
+    navigate(`/quotes/${tab}${filters && `?${filters}`}`);
+  };
+  const words = quoteWords(kind ?? "quote", t);
+  // Who has no pro forma invoice sees nothing of them but the button that makes one.
+  const hasProformas = kind !== null || !!counts?.by_kind.proforma;
+  const quoteCount = (n: number) => plural("quotes.quote_count", n);
+  const proformaCount = (n: number) => plural("proforma.quote_count", n);
+  const titleCount = ({ by_kind }: QuoteCounts) => {
+    if (kind === "proforma") return proformaCount(by_kind.proforma);
+    if (kind === "quote" || by_kind.proforma === 0) return quoteCount(by_kind.quote);
+    return `${quoteCount(by_kind.quote)}, ${proformaCount(by_kind.proforma)}`;
+  };
+  const statusTabs = STATUS_TABS.map((tab) => ({
+    value: tab.value,
+    label: t(tab.labelKey),
+    count:
+      (tab.value === "all"
+        ? counts && Object.values(counts.by_status).reduce((sum, n) => sum + n, 0)
+        : counts?.by_status[tab.value]) ?? undefined,
+    priority: tab.priority,
+  }));
+
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-bold tracking-tight">{t("quotes.title")}</h1>
+      <PageHeader title={t("quotes.title")} count={counts ? titleCount(counts) : null}>
         {canCreate && (
-          <Button onClick={() => navigate("/quotes/new")} title={`${t("quotes.new_quote")} (N)`}>
-            <Plus className="h-4 w-4 mr-2" /> {t("quotes.new_quote")}
-          </Button>
+          <PageLinkAction
+            to={quoteFormPath("proforma")}
+            icon={ReceiptText}
+            label={t("proforma.new_quote")}
+            variant="outline"
+          />
         )}
-      </div>
+        {canCreate && (
+          <PageAction
+            icon={Plus}
+            label={t("quotes.new_quote")}
+            title={`${t("quotes.new_quote")} (N)`}
+            onClick={() => navigate("/quotes/new")}
+          />
+        )}
+      </PageHeader>
 
-      <div className="flex flex-col sm:flex-row gap-4">
-        <Tabs value={statusFilter} onValueChange={(v) => navigate(`/quotes/${v}`)}>
-          <TabsList>
-            <TabsTrigger value="all">{t("quotes.tab_all")}</TabsTrigger>
-            <TabsTrigger value="draft">{t("quotes.tab_draft")}</TabsTrigger>
-            <TabsTrigger value="sent">{t("quotes.tab_sent")}</TabsTrigger>
-            <TabsTrigger value="accepted">{t("quotes.tab_accepted")}</TabsTrigger>
-            <TabsTrigger value="rejected">{t("quotes.tab_rejected")}</TabsTrigger>
-            <TabsTrigger value="converted">{t("quotes.tab_converted")}</TabsTrigger>
-          </TabsList>
-        </Tabs>
-        <div className="flex items-center gap-3">
-          <div className="relative max-w-sm">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-            <Input
-              placeholder={t("quotes.search_placeholder")}
-              aria-label={t("common.search")}
-              value={search}
-              onChange={(e) => {
-                setSearch(e.target.value);
-                setPage(1);
+      <Tabs value={statusFilter} onValueChange={openTab}>
+        <OverflowTabsList
+          tabs={statusTabs}
+          value={statusFilter}
+          onValueChange={openTab}
+          moreLabel={t("common.more")}
+        />
+      </Tabs>
+
+      <div className="table-panel">
+        <ListToolbar>
+          <SearchField
+            placeholder={t("quotes.search_placeholder")}
+            value={search}
+            onChange={(value) => {
+              change({ search: value });
+            }}
+          />
+          {hasProformas && (
+            <QuoteKindFilter
+              value={kind}
+              onChange={(next) => {
+                change({ kind: next });
               }}
-              className="pl-9"
             />
-          </div>
+          )}
           <DateRangeFilter
             value={dateRange}
             onChange={(r) => {
-              setDateRange(r);
-              setPage(1);
+              change({ from: r.from, to: r.to });
             }}
+            clearInChips
           />
-        </div>
-      </div>
+          <TagsFilter
+            value={tags}
+            onChange={(next) => {
+              change({ tags: next });
+            }}
+            options={tagSuggestions}
+          />
+        </ListToolbar>
 
-      <div className="glass-table-wrapper">
-        <Table stickyFirstColumn>
+        {hasFilters && (
+          <FilterChipsBar
+            onClearAll={clearFilters}
+            summary={
+              counts && loaded
+                ? t("common.shown_of", {
+                    shown: formatCount(total),
+                    total:
+                      kind === null && hasProformas
+                        ? formatCount(counts.total)
+                        : titleCount(counts),
+                  })
+                : null
+            }
+          >
+            {kind && (
+              <FilterChip
+                label={t("quotes.type")}
+                value={t(QUOTE_KIND_TITLES[kind])}
+                removeLabel={t("common.remove_filter", { filter: t("quotes.type") })}
+                onRemove={() => {
+                  change({ kind: null });
+                }}
+              />
+            )}
+            {dateActive && (
+              <FilterChip
+                label={t("quotes.issue_date")}
+                value={dateLabel}
+                removeLabel={t("common.remove_filter", { filter: t("quotes.issue_date") })}
+                onRemove={() => {
+                  change({ from: undefined, to: undefined });
+                }}
+              />
+            )}
+            {tags.length > 0 && (
+              <FilterChip
+                label={t("tags.title")}
+                value={tags.join(", ")}
+                removeLabel={t("common.remove_filter", { filter: t("tags.title") })}
+                onRemove={() => {
+                  change({ tags: [] });
+                }}
+              />
+            )}
+            {search && (
+              <FilterChip
+                label={t("common.search")}
+                value={search}
+                removeLabel={t("common.remove_filter", { filter: t("common.search") })}
+                onRemove={() => {
+                  change({ search: "" });
+                }}
+              />
+            )}
+          </FilterChipsBar>
+        )}
+
+        <Table>
           <TableHeader>
             <TableRow>
-              <TableCell className="font-medium text-sm text-muted-foreground">
+              <TableCell className={cn(MAIN_COLUMN, "font-medium text-sm text-muted-foreground")}>
                 {t("quotes.quote_number")}
               </TableCell>
-              <TableCell className="font-medium text-sm text-muted-foreground">
+              <TableCell className={cn(WIDE_ONLY, "font-medium text-sm text-muted-foreground")}>
                 {t("quotes.customer")}
               </TableCell>
-              <TableCell className="font-medium text-sm text-muted-foreground">
+              <TableCell className={cn(WIDE_ONLY, "font-medium text-sm text-muted-foreground")}>
                 {t("quotes.issue_date")}
               </TableCell>
-              <TableCell className="font-medium text-sm text-muted-foreground">
+              <TableCell className={cn(WIDE_ONLY, "font-medium text-sm text-muted-foreground")}>
                 {t("quotes.valid_until")}
               </TableCell>
               <TableCell className="font-medium text-sm text-muted-foreground text-right">
                 {t("common.total")}
               </TableCell>
-              <TableCell className="font-medium text-sm text-muted-foreground">
+              <TableCell className={cn(WIDE_ONLY, "font-medium text-sm text-muted-foreground")}>
                 {t("quotes.status")}
               </TableCell>
             </TableRow>
           </TableHeader>
           <TableBody>
-            {quotes.length === 0 && (
+            {loaded && quotes.length === 0 && (
               <TableRow>
                 <TableCell colSpan={6} className="p-0">
-                  <EmptyState
-                    icon={FileText}
-                    title={t("quotes.empty_title")}
-                    description={t("quotes.empty_description")}
-                    actionLabel={t("quotes.new_quote")}
-                    onAction={canCreate ? () => navigate("/quotes/new") : undefined}
-                  />
+                  {hasFilters ? (
+                    <EmptyState
+                      icon={SearchX}
+                      title={words("quotes.no_matches_title")}
+                      description={t("quotes.no_matches_filters")}
+                      actionLabel={t("common.clear_all")}
+                      onAction={clearFilters}
+                    />
+                  ) : statusFilter !== "all" ? (
+                    <EmptyState
+                      icon={FileText}
+                      title={t("quotes.no_matches_title")}
+                      description={t("quotes.no_matches_status")}
+                    />
+                  ) : (
+                    <EmptyState
+                      icon={FileText}
+                      title={t("quotes.empty_title")}
+                      description={t("quotes.empty_description")}
+                      actionLabel={t("quotes.new_quote")}
+                      onAction={canCreate ? () => navigate("/quotes/new") : undefined}
+                    />
+                  )}
                 </TableCell>
               </TableRow>
             )}
@@ -173,19 +362,30 @@ export default function Quotes() {
                 )}
                 onClick={() => navigate(`/quotes/${q.id}`)}
               >
-                <TableCell className="font-medium">{q.quote_number}</TableCell>
-                <TableCell>{q.customer_name}</TableCell>
-                <TableCell className="text-muted-foreground">{formatDate(q.issue_date)}</TableCell>
-                <TableCell className="text-muted-foreground">
+                <TableCell className={cn(MAIN_COLUMN, "font-medium")}>
+                  {q.quote_number}
+                  {q.kind === "proforma" && (
+                    <Badge variant="secondary" className="ml-2 align-middle">
+                      {t("proforma.label")}
+                    </Badge>
+                  )}
+                  <PhoneLine>{q.customer_name}</PhoneLine>
+                </TableCell>
+                <TableCell className={cn(WIDE_ONLY, WRAPPED)}>{q.customer_name}</TableCell>
+                <TableCell className={cn(WIDE_ONLY, "text-muted-foreground")}>
+                  {formatDate(q.issue_date)}
+                </TableCell>
+                <TableCell className={cn(WIDE_ONLY, "text-muted-foreground")}>
                   {q.valid_until ? formatDate(q.valid_until) : "-"}
                 </TableCell>
                 <TableCell className="text-right tabular-nums font-medium">
                   {formatCurrency(q.total, q.currency)}
+                  <div className="mt-1 flex justify-end sm:hidden">
+                    <QuoteStatusBadge quote={q} />
+                  </div>
                 </TableCell>
-                <TableCell>
-                  <Badge variant="secondary" className={QUOTE_STATUS_COLORS[q.status]}>
-                    {q.status}
-                  </Badge>
+                <TableCell className={WIDE_ONLY}>
+                  <QuoteStatusBadge quote={q} />
                 </TableCell>
               </TableRow>
             ))}
@@ -199,7 +399,7 @@ export default function Quotes() {
             variant="outline"
             size="sm"
             disabled={page <= 1}
-            onClick={() => setPage(page - 1)}
+            onClick={() => change({ page: page - 1 })}
           >
             {t("common.previous")}
           </Button>
@@ -210,7 +410,7 @@ export default function Quotes() {
             variant="outline"
             size="sm"
             disabled={page >= totalPages}
-            onClick={() => setPage(page + 1)}
+            onClick={() => change({ page: page + 1 })}
           >
             {t("common.next")}
           </Button>

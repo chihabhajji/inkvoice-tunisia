@@ -4,10 +4,13 @@ import { z } from "zod";
 import { getDb } from "../database/connection";
 import { requirePermission } from "../middleware/auth";
 import { logActivity } from "../services/activity.service";
+import { numberReaders, readCsvUpload } from "../services/csv-reader";
 import * as productService from "../services/product.service";
 import { buildCsv, type CsvColumn, csvHeaders } from "../utils/csv";
-import { parseCsv } from "../utils/csv-parser";
+import { cellAt, cellsOf, parseCsv } from "../utils/csv-parser";
 import { todayIso } from "../utils/date";
+import { HttpError } from "../utils/http-error";
+import { refuseUploadInDemo } from "../utils/uploaded-file";
 
 const products = new Hono();
 
@@ -19,6 +22,11 @@ products.get("/", requirePermission("products", "read"), (c) => {
   const limit = Math.min(Math.max(1, parseInt(c.req.query("limit") || "20", 10) || 20), 100);
 
   const data = productService.listProducts({ category, active, search, page, limit });
+  return c.json({ success: true, data });
+});
+
+products.get("/counts", requirePermission("products", "read"), (c) => {
+  const data = productService.countProducts({ search: c.req.query("search") });
   return c.json({ success: true, data });
 });
 
@@ -69,7 +77,7 @@ products.post("/import/preview", requirePermission("products", "create"), async 
   if (file.size > 5_000_000) {
     return c.json({ success: false, error: "CSV file too large (max 5MB)" }, 400);
   }
-  const text = await file.text();
+  const { text, csv } = await readCsvUpload(file);
   const parsed = parseCsv(text);
   if (parsed.headers.length === 0) {
     return c.json({ success: false, error: "CSV has no header row" }, 400);
@@ -93,6 +101,7 @@ products.post("/import/preview", requirePermission("products", "create"), async 
   return c.json({
     success: true,
     data: {
+      csv,
       headers: parsed.headers,
       sample_rows: parsed.rows.slice(0, 5),
       total_rows: parsed.rows.length,
@@ -104,6 +113,8 @@ products.post("/import/preview", requirePermission("products", "create"), async 
 
 products.post("/import", requirePermission("products", "create"), async (c) => {
   const body = await c.req.json().catch(() => null);
+  // A dry run saves nothing.
+  if (body?.dry_run !== true) refuseUploadInDemo();
   const parsed = productImportSchema.parse(body);
   const csv = parseCsv(parsed.csv);
   if (csv.headers.length === 0) {
@@ -119,17 +130,20 @@ products.post("/import", requirePermission("products", "create"), async (c) => {
   }
 
   const errors: { row: number; reason: string }[] = [];
-  const validRows: Record<string, string | number>[] = [];
+  const validRows: { row: number; data: Record<string, string | number> }[] = [];
+  const [readAmount] = numberReaders([cellsOf(csv.rows, mappingByIndex, "unit_price")]);
 
   csv.rows.forEach((row, idx) => {
     const product: Record<string, string | number> = {};
+    let unread: string | null = null;
     mappingByIndex.forEach((field, colIdx) => {
       if (!field) return;
-      const value = (row[colIdx] ?? "").trim();
+      const value = cellAt(row, colIdx);
       if (!value) return;
       if (field === "unit_price") {
-        const n = parseFloat(value.replace(/[,]/g, ""));
-        if (Number.isFinite(n)) product[field] = n;
+        const amount = readAmount(value);
+        if (amount === null) unread = `Can't read the amount "${value}"`;
+        else product[field] = amount;
       } else {
         product[field] = value;
       }
@@ -139,11 +153,15 @@ products.post("/import", requirePermission("products", "create"), async (c) => {
       errors.push({ row: idx + 2, reason: "Missing required field 'name'" });
       return;
     }
+    if (unread) {
+      errors.push({ row: idx + 2, reason: unread });
+      return;
+    }
     if (product.unit_price !== undefined && (product.unit_price as number) < 0) {
       errors.push({ row: idx + 2, reason: "unit_price must be >= 0" });
       return;
     }
-    validRows.push(product);
+    validRows.push({ row: idx + 2, data: product });
   });
 
   if (parsed.dry_run) {
@@ -153,19 +171,19 @@ products.post("/import", requirePermission("products", "create"), async (c) => {
         dry_run: true,
         would_create: validRows.length,
         errors,
-        first_preview: validRows.slice(0, 3),
+        first_preview: validRows.slice(0, 3).map(({ data }) => data),
       },
     });
   }
 
   let created = 0;
-  for (const data of validRows) {
+  for (const { row, data } of validRows) {
     try {
       productService.createProduct(data);
       created++;
     } catch (err) {
       errors.push({
-        row: validRows.indexOf(data) + 2,
+        row,
         reason: err instanceof Error ? err.message : "Insert failed",
       });
     }
@@ -176,6 +194,14 @@ products.post("/import", requirePermission("products", "create"), async (c) => {
     data: { created, failed: errors.length, errors },
   });
 });
+
+/** Refuses a name that another category or unit has. */
+function refuseTakenName(table: "product_categories" | "product_units", name: string): void {
+  if (!getDb().query(`SELECT 1 FROM ${table} WHERE name = ?`).get(name)) return;
+  throw table === "product_units"
+    ? new HttpError(409, "Unit name already exists", undefined, "UNIT_EXISTS")
+    : new HttpError(409, "Category name already exists", undefined, "CATEGORY_EXISTS");
+}
 
 // --- Product Categories ---
 products.get("/categories", requirePermission("products", "read"), (c) => {
@@ -189,6 +215,7 @@ products.get("/categories", requirePermission("products", "read"), (c) => {
 products.post("/categories", requirePermission("products", "create"), async (c) => {
   const body = await c.req.json();
   const parsed = z.object({ name: z.string().min(1).max(100) }).parse(body);
+  refuseTakenName("product_categories", parsed.name);
   const db = getDb();
   const id = crypto.randomBytes(16).toString("hex");
   db.run("INSERT INTO product_categories (id, name, is_builtin) VALUES (?, ?, 0)", [
@@ -209,10 +236,7 @@ products.put("/categories/:id", requirePermission("products", "update"), async (
   const body = await c.req.json();
   const parsed = z.object({ name: z.string().min(1).max(100) }).parse(body);
   if (parsed.name !== row.name) {
-    const existing = db
-      .query("SELECT id FROM product_categories WHERE name = ? AND id != ?")
-      .get(parsed.name, id);
-    if (existing) return c.json({ success: false, error: "Category name already exists" }, 409);
+    refuseTakenName("product_categories", parsed.name);
     db.exec("BEGIN");
     try {
       db.run("UPDATE product_categories SET name = ? WHERE id = ?", [parsed.name, id]);
@@ -258,6 +282,7 @@ products.post("/units", requirePermission("products", "create"), async (c) => {
   const parsed = z
     .object({ name: z.string().min(1).max(100), symbol: z.string().max(10).optional() })
     .parse(body);
+  refuseTakenName("product_units", parsed.name);
   const db = getDb();
   const id = crypto.randomBytes(16).toString("hex");
   db.run("INSERT INTO product_units (id, name, symbol, is_builtin) VALUES (?, ?, ?, 0)", [
@@ -281,10 +306,7 @@ products.put("/units/:id", requirePermission("products", "update"), async (c) =>
     .object({ name: z.string().min(1).max(100), symbol: z.string().max(10).optional() })
     .parse(body);
   if (parsed.name !== row.name) {
-    const existing = db
-      .query("SELECT id FROM product_units WHERE name = ? AND id != ?")
-      .get(parsed.name, id);
-    if (existing) return c.json({ success: false, error: "Unit name already exists" }, 409);
+    refuseTakenName("product_units", parsed.name);
     db.exec("BEGIN");
     try {
       db.run("UPDATE product_units SET name = ?, symbol = ? WHERE id = ?", [
@@ -333,8 +355,8 @@ products.get("/:id", requirePermission("products", "read"), (c) => {
 
 const productSchema = z.object({
   name: z.string().min(1).max(255),
-  description: z.string().max(1000).optional().or(z.literal("")),
-  sku: z.string().max(50).optional().or(z.literal("")),
+  description: z.string().max(1000).nullish(),
+  sku: z.string().max(50).nullish(),
   unit_price: z.number().min(0),
   unit: z.string().max(20).optional(),
   category: z.string().max(100).optional(),

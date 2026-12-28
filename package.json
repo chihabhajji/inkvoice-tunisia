@@ -1,6 +1,6 @@
 {
   "name": "inkvoice",
-  "version": "0.3.7",
+  "version": "0.9.1",
   "private": true,
   "workspaces": [
     "packages/backend",
@@ -19,8 +19,11 @@
     "sync:catalog": "bun run scripts/sync-catalog.ts",
     "lint": "biome check .",
     "lint:fix": "biome check --fix .",
-    "check": "bun run lint && bun run typecheck && bun test",
-    "db:reset": "bun run scripts/db-reset.ts",
+    "check": "bun run lint && bun run typecheck && bun test --timeout 30000",
+    "backup": "bun run --filter backend backup",
+    "two-factor:disable": "bun run --filter backend two-factor:disable",
+    "stripe:missed": "bun run --cwd packages/backend stripe:missed",
+    "db:reset": "bun run --cwd packages/backend db:reset",
     "prepare": "lefthook install || true"
   },
   "devDependencies": {

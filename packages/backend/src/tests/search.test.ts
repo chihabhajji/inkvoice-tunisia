@@ -67,6 +67,35 @@ afterAll(() => {
   }
 });
 
+describe("the index", () => {
+  const entry = (id: string) =>
+    getDb().query("SELECT rowid, body FROM search_index WHERE id = ?").get(id) as {
+      rowid: number;
+      body: string;
+    };
+
+  test("is written again only when the text that is searched changes", () => {
+    const db = getDb();
+    const before = entry("inv-1");
+    db.run("UPDATE invoices SET status = 'paid', amount_paid = 5 WHERE id = 'inv-1'");
+    expect(entry("inv-1")).toEqual(before);
+    db.run("UPDATE invoices SET notes = 'Yearly subscription renewal' WHERE id = 'inv-1'");
+    expect(entry("inv-1").body).toContain("Yearly");
+    expect(search("Quarterly")).toEqual([]);
+    db.run(
+      "UPDATE invoices SET notes = 'Quarterly subscription renewal', status = 'sent', amount_paid = 0 WHERE id = 'inv-1'",
+    );
+
+    const customer = entry("cust-acme");
+    db.run("UPDATE customers SET city = 'Paris' WHERE id = 'cust-acme'");
+    expect(entry("cust-acme")).toEqual(customer);
+    db.run("UPDATE products SET unit_price = 1 WHERE id = 'prod-widget'");
+    db.run("UPDATE products SET sku = 'W-101' WHERE id = 'prod-widget'");
+    expect(entry("prod-widget").body).toContain("W-101");
+    db.run("UPDATE products SET sku = 'W-100', unit_price = 49.99 WHERE id = 'prod-widget'");
+  });
+});
+
 describe("search service", () => {
   test("finds customers by name", () => {
     const hits = search("Acme");
@@ -137,6 +166,50 @@ describe("GET /search", () => {
   test("requires auth", async () => {
     const res = await app.request("/api/v1/search?q=Acme");
     expect(res.status).toBe(401);
+  });
+});
+
+describe("names that the index doesn't find", () => {
+  const titles = async (typed: string, token = adminToken) => {
+    const res = await app.request(`/api/v1/search?q=${encodeURIComponent(typed)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const { data } = (await res.json()) as { data: { hits: { kind: string; title: string }[] } };
+    return data.hits.map(({ kind, title }) => `${kind} ${title}`);
+  };
+
+  beforeAll(() => {
+    const db = getDb();
+    db.run("INSERT INTO customers (id, name) VALUES ('cust-isik', 'Işık Straße')");
+    db.run("INSERT INTO products (id, name, unit_price) VALUES ('prod-isik', 'Işık Łódź', 1)");
+  });
+
+  test("follow its hits, once each", async () => {
+    for (const typed of ["ISIK", "şık"]) {
+      expect(await titles(typed)).toEqual(["customer Işık Straße", "product Işık Łódź"]);
+    }
+    expect((await titles("ışık")).sort()).toEqual(["customer Işık Straße", "product Işık Łódź"]);
+    expect(await titles("strasse")).toEqual(["customer Işık Straße"]);
+    expect(await titles("lodz")).toEqual(["product Işık Łódź"]);
+    expect(search("isik", { limit: 1 })).toHaveLength(1);
+  });
+
+  test("stay hidden from a user who may not see customers", async () => {
+    const db = getDb();
+    const password = await Bun.password.hash("onlyproducts123", "bcrypt");
+    db.run(
+      "INSERT INTO users (id, username, password_hash, role) VALUES ('u-products', 'products', ?, NULL)",
+      [password],
+    );
+    db.run(
+      "INSERT INTO user_permissions (id, user_id, resource, action) VALUES ('p-1', 'u-products', 'products', 'read')",
+    );
+    const token = await login("products", "onlyproducts123");
+    expect(await titles("isik", token)).toEqual(["product Işık Łódź"]);
+  });
+
+  test("a NUL finds nothing and breaks nothing", async () => {
+    expect(await titles("\u0000")).toEqual([]);
   });
 });
 

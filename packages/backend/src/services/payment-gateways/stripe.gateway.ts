@@ -1,10 +1,8 @@
-import type Stripe from "stripe";
 import {
   constructWebhookEvent,
   createCheckoutSession,
-  handlePaymentSuccess,
   isStripeConfigured,
-  saveMethodFromCheckoutSession,
+  processStripeEvent,
   chargeOffSession as stripeChargeOffSession,
 } from "../stripe.service";
 import type {
@@ -31,9 +29,12 @@ export const stripeGateway: PaymentGateway = {
       invoiceId: ctx.invoiceId,
       shareToken: ctx.shareToken,
       amount: ctx.amount,
+      cashDiscount: ctx.cashDiscount,
       currency: ctx.currency,
       customerEmail: ctx.customerEmail,
-      successUrl: ctx.successUrl,
+      // Stripe puts the id in. With it finishCheckout() books the payment when
+      // the customer is back, whether or not a message from Stripe arrives.
+      successUrl: `${ctx.successUrl}&session_id={CHECKOUT_SESSION_ID}`,
       cancelUrl: ctx.cancelUrl,
       save_card: ctx.save_card,
       customerId: ctx.customerId,
@@ -46,13 +47,7 @@ export const stripeGateway: PaymentGateway = {
     if (!signature) throw new Error("Missing stripe-signature header");
 
     const event = await constructWebhookEvent(rawBody, signature);
-    if (event.type === "checkout.session.completed") {
-      const session = event.data.object as Stripe.Checkout.Session;
-      const recorded = handlePaymentSuccess(session as never);
-      await saveMethodFromCheckoutSession(session);
-      return { handled: true, recorded };
-    }
-    return { handled: false, recorded: false };
+    return processStripeEvent(event);
   },
 
   chargeOffSession(ctx: OffSessionContext): Promise<OffSessionResult> {

@@ -3,6 +3,9 @@
 // backend's merged payload (packages/backend/src/plugins/merge.ts and
 // catalog.service.ts), which is the shape of record.
 
+import { matchesSearch } from "@/lib/search-text";
+import { getPlugins } from "./registry";
+
 export type BlockedReason =
   | null
   | "planned"
@@ -131,18 +134,40 @@ export function filterPlugins(
   entries: CatalogPluginEntry[],
   filters: PluginFilters,
 ): CatalogPluginEntry[] {
-  const q = filters.query.trim().toLowerCase();
   return entries.filter((p) => {
     if (filters.category !== "all" && p.category !== filters.category) return false;
     if (filters.status === "enabled" && !p.enabled) return false;
     if (filters.status === "disabled" && !(p.installed && !p.enabled)) return false;
     if (filters.status === "planned" && p.status !== "planned") return false;
-    if (q) {
-      const hay = `${p.name}\n${p.tagline}\n${p.category}\n${p.description}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
+    return matchesSearch(`${p.name}\n${p.tagline}\n${p.category}\n${p.description}`, filters.query);
   });
+}
+
+/**
+ * The entry's tagline and description in the reader's language. The catalog
+ * sends English; the translation for a plugin id (plugins.catalog_text) is
+ * used while the catalog text still matches the English it was made from, so
+ * a catalog that changes its wording is never covered by a stale translation.
+ * Whitespace is compared loosely: the catalog wraps its lines. A plugin the
+ * catalog does not list yet arrives without a name or text and shows its own.
+ */
+export function localizeEntry(
+  entry: CatalogPluginEntry,
+  translate: (key: string) => string,
+  english: (key: string) => string,
+): CatalogPluginEntry {
+  const own = entry.name === entry.id && getPlugins().find((p) => p.id === entry.id);
+  if (own) {
+    return { ...entry, name: translate(own.nameKey), tagline: translate(own.descriptionKey) };
+  }
+  const flat = (s: string) => s.replace(/\s+/g, " ").trim();
+  const pick = (field: "tagline" | "description") => {
+    const key = `plugins.catalog_text.${entry.id}.${field}`;
+    const source = english(key);
+    if (source === key || flat(source) !== flat(entry[field])) return entry[field];
+    return translate(key);
+  };
+  return { ...entry, tagline: pick("tagline"), description: pick("description") };
 }
 
 /** A vote affordance exists only for planned entries while egress is on.

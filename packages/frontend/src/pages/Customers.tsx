@@ -1,8 +1,8 @@
-import { Download, Pencil, Plus, Search, Trash2, Upload, Users } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { Download, Pencil, Plus, SearchX, Trash2, Upload, Users } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
-import { api } from "@/api/client";
+import { ApiError, api } from "@/api/client";
 import { BatchActionToolbar } from "@/components/shared/BatchActionToolbar";
 import {
   ColumnVisibilityMenu,
@@ -11,31 +11,47 @@ import {
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { CsvImportDialog } from "@/components/shared/CsvImportDialog";
 import { EmptyState } from "@/components/shared/EmptyState";
+import { FilterChip } from "@/components/shared/FilterChip";
+import {
+  FilterChipsBar,
+  ListToolbar,
+  PageAction,
+  PageHeader,
+  SearchField,
+} from "@/components/shared/ListPage";
+import { MAIN_COLUMN, PhoneLine, WIDE_ONLY, WRAPPED } from "@/components/shared/PhoneRow";
 import {
   SortableColumnHeader,
   type SortState,
   sortData,
 } from "@/components/shared/SortableColumnHeader";
-import { TagInput } from "@/components/shared/TagInput";
+import { TagsFilter } from "@/components/shared/TagsFilter";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHeader, TableRow } from "@/components/ui/table";
 import { useCan } from "@/hooks/use-can";
+import { useListAddress } from "@/hooks/use-list-address";
 import { useNewEntityShortcut } from "@/hooks/use-new-entity-shortcut";
+import { useFormatCount, usePlural } from "@/hooks/use-plural";
 import { useTranslation } from "@/i18n";
 import { formatApiError } from "@/lib/format-api-error";
 import { consumeRowHighlight } from "@/lib/highlight-row";
+import { rememberList } from "@/lib/list-address";
+import { pageWithRows } from "@/lib/list-page";
 import { cn } from "@/lib/utils";
 import CustomerForm from "@/pages/CustomerForm";
 
 export default function Customers() {
   const { t } = useTranslation();
+  const plural = usePlural();
+  const formatCount = useFormatCount();
   const [customers, setCustomers] = useState<any[]>([]);
   const [total, setTotal] = useState(0);
-  const [page, setPage] = useState(1);
-  const [search, setSearch] = useState("");
-  const [tags, setTags] = useState<string[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  // How many customers there are in all, whatever the filters.
+  const [allCount, setAllCount] = useState<number | null>(null);
+  const [countsVersion, setCountsVersion] = useState(0);
+  const { query, page, search, tags, change } = useListAddress();
   const [tagSuggestions, setTagSuggestions] = useState<string[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [sort, setSort] = useState<SortState | null>(null);
@@ -56,18 +72,52 @@ export default function Customers() {
   const isForm =
     location.pathname.includes("/new") || (id && location.pathname.includes("/customers/"));
 
+  // Typing in the search sends a request per key; only the latest one may land.
+  const listRequest = useRef(0);
   const fetchCustomers = useCallback(async () => {
+    const request = ++listRequest.current;
     const params: Record<string, string> = { page: String(page), limit: "20" };
     if (search) params.search = search;
     if (tags.length > 0) params.tags = tags.join(",");
     const res = await api.listCustomers(params);
+    if (request !== listRequest.current) return;
+    const shownPage = pageWithRows(page, res.data);
+    if (shownPage !== page) return change({ page: shownPage });
     setCustomers(res.data.items);
     setTotal(res.data.total);
-  }, [page, search, tags]);
+    setLoaded(true);
+  }, [page, search, tags, change]);
 
   useEffect(() => {
     fetchCustomers();
+    // An answer that arrives after the list was left must not change the address.
+    return () => {
+      listRequest.current++;
+    };
   }, [fetchCustomers]);
+  useEffect(() => {
+    if (!isForm) rememberList("/customers", query);
+  }, [isForm, query]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: countsVersion asks for a refetch after a change
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getCustomerCounts()
+      .then((res) => {
+        if (!cancelled) setAllCount(res.data.total);
+      })
+      .catch(() => {
+        // The header reads fine without the number.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [countsVersion]);
+  // After a change, the rows and the number both need a new look.
+  const refresh = () => {
+    fetchCustomers();
+    setCountsVersion((v) => v + 1);
+  };
   useEffect(() => {
     api.listTags().then((r) => setTagSuggestions(r.data.map((t) => t.name)));
   }, []);
@@ -102,6 +152,8 @@ export default function Customers() {
   if (isForm) {
     return (
       <CustomerForm
+        // Its own form each: the details of one are not saved over another.
+        key={id ?? "new"}
         onSave={() => {
           // When reached via "Add customer" from another page, return there and
           // hand off the new customer's id so the caller can auto-select it.
@@ -111,7 +163,7 @@ export default function Customers() {
             navigate(returnTo, { state: addedCustomerId ? { addedCustomerId } : undefined });
           } else {
             navigate("/customers");
-            fetchCustomers();
+            refresh();
           }
         }}
       />
@@ -144,7 +196,7 @@ export default function Customers() {
     try {
       await api.deleteCustomer(deleteConfirm.id);
       toast.success(t("customers.customer_deleted"));
-      fetchCustomers();
+      refresh();
     } catch (err: unknown) {
       toast.error(formatApiError(err, t));
     } finally {
@@ -158,11 +210,17 @@ export default function Customers() {
     try {
       const res = await api.batchCustomers(Array.from(selected), "delete");
       if (res.data.succeeded > 0)
-        toast.success(t("customers.batch_deleted", { count: res.data.succeeded }));
-      if (res.data.failed > 0)
-        toast.error(t("customers.batch_delete_failed", { count: res.data.failed }));
+        toast.success(plural("customers.batch_deleted", res.data.succeeded));
+      const first = res.data.errors[0];
+      if (first)
+        toast.error(plural("customers.batch_delete_failed", res.data.failed), {
+          description: formatApiError(
+            new ApiError(first.reason, 409, undefined, first.code, first.data),
+            t,
+          ),
+        });
       setSelected(new Set());
-      fetchCustomers();
+      refresh();
     } catch (err: unknown) {
       toast.error(formatApiError(err, t));
     } finally {
@@ -171,67 +229,47 @@ export default function Customers() {
     }
   };
 
+  const hasFilters = tags.length > 0 || !!search;
+  const clearFilters = () => {
+    change({ search: "", tags: [] });
+  };
+
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-bold tracking-tight">{t("customers.title")}</h1>
-        <div className="flex items-center gap-2">
-          {canCreate && (
-            <Button variant="outline" onClick={() => setImportOpen(true)}>
-              <Upload className="h-4 w-4 mr-2" /> {t("import.import_button")}
-            </Button>
-          )}
-          {can("customers", "export") && (
-            <Button
-              variant="outline"
-              onClick={() => {
-                const params: Record<string, string> = {};
-                if (search) params.search = search;
-                if (tags.length > 0) params.tags = tags.join(",");
-                window.open(api.exportCsvUrl("customers", params), "_blank");
-              }}
-            >
-              <Download className="h-4 w-4 mr-2" /> {t("common.export_csv")}
-            </Button>
-          )}
-          {canCreate && (
-            <Button
-              onClick={() => navigate("/customers/new")}
-              title={`${t("customers.add_customer")} (N)`}
-            >
-              <Plus className="h-4 w-4 mr-2" /> {t("customers.add_customer")}
-            </Button>
-          )}
-          <ColumnVisibilityMenu storageKey="inkvoice-cols-customers" columns={customerColumns} />
-        </div>
-      </div>
-
-      <div className="flex flex-col sm:flex-row gap-3">
-        <div className="relative max-w-sm">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-          <Input
-            placeholder={t("customers.search_placeholder")}
-            aria-label={t("common.search")}
-            value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setPage(1);
-            }}
-            className="pl-9"
+      <PageHeader
+        title={t("customers.title")}
+        count={allCount === null ? null : plural("customers.customer_count", allCount)}
+      >
+        {canCreate && (
+          <PageAction
+            variant="outline"
+            icon={Upload}
+            label={t("import.import_button")}
+            onClick={() => setImportOpen(true)}
           />
-        </div>
-        <TagInput
-          value={tags}
-          onChange={(next) => {
-            setTags(next);
-            setPage(1);
-          }}
-          suggestions={tagSuggestions}
-          placeholder={t("tags.filter_placeholder")}
-          ariaLabel={t("tags.filter_placeholder")}
-          className="max-w-xs"
-        />
-      </div>
+        )}
+        {can("customers", "export") && (
+          <PageAction
+            variant="outline"
+            icon={Download}
+            label={t("common.export_csv")}
+            onClick={() => {
+              const params: Record<string, string> = {};
+              if (search) params.search = search;
+              if (tags.length > 0) params.tags = tags.join(",");
+              window.open(api.exportCsvUrl("customers", params), "_blank");
+            }}
+          />
+        )}
+        {canCreate && (
+          <PageAction
+            icon={Plus}
+            label={t("customers.add_customer")}
+            title={`${t("customers.add_customer")} (N)`}
+            onClick={() => navigate("/customers/new")}
+          />
+        )}
+      </PageHeader>
 
       <BatchActionToolbar selectedCount={selected.size} onClear={() => setSelected(new Set())}>
         <Button size="xs" variant="destructive" onClick={() => setBatchDeleteOpen(true)}>
@@ -239,14 +277,74 @@ export default function Customers() {
         </Button>
       </BatchActionToolbar>
 
-      <div className="glass-table-wrapper">
-        <Table stickyFirstColumn>
+      <div className="table-panel">
+        <ListToolbar>
+          <SearchField
+            placeholder={t("customers.search_placeholder")}
+            value={search}
+            onChange={(value) => {
+              change({ search: value });
+            }}
+          />
+          <TagsFilter
+            value={tags}
+            onChange={(next) => {
+              change({ tags: next });
+            }}
+            options={tagSuggestions}
+          />
+          <div className="ml-auto max-sm:hidden">
+            <ColumnVisibilityMenu
+              storageKey="inkvoice-cols-customers"
+              columns={customerColumns}
+              iconOnly
+            />
+          </div>
+        </ListToolbar>
+
+        {hasFilters && (
+          <FilterChipsBar
+            onClearAll={clearFilters}
+            summary={
+              allCount !== null && loaded
+                ? t("common.shown_of", {
+                    shown: formatCount(total),
+                    total: plural("customers.customer_count", allCount),
+                  })
+                : null
+            }
+          >
+            {tags.length > 0 && (
+              <FilterChip
+                label={t("tags.title")}
+                value={tags.join(", ")}
+                removeLabel={t("common.remove_filter", { filter: t("tags.title") })}
+                onRemove={() => {
+                  change({ tags: [] });
+                }}
+              />
+            )}
+            {search && (
+              <FilterChip
+                label={t("common.search")}
+                value={search}
+                removeLabel={t("common.remove_filter", { filter: t("common.search") })}
+                onRemove={() => {
+                  change({ search: "" });
+                }}
+              />
+            )}
+          </FilterChipsBar>
+        )}
+
+        <Table>
           <TableHeader>
             <TableRow>
               {canDelete && (
                 <TableCell className="w-10" onClick={(e) => e.stopPropagation()}>
                   <Checkbox
                     checked={allSelected}
+                    aria-label={t("common.select_all_rows")}
                     indeterminate={someSelected && !allSelected}
                     onCheckedChange={toggleAll}
                   />
@@ -258,6 +356,7 @@ export default function Customers() {
                   sortKey="name"
                   currentSort={sort}
                   onSort={handleSort}
+                  className={MAIN_COLUMN}
                 />
               )}
               {isColVisible("email") && (
@@ -266,6 +365,7 @@ export default function Customers() {
                   sortKey="email"
                   currentSort={sort}
                   onSort={handleSort}
+                  className={WIDE_ONLY}
                 />
               )}
               {isColVisible("phone") && (
@@ -274,6 +374,7 @@ export default function Customers() {
                   sortKey="phone"
                   currentSort={sort}
                   onSort={handleSort}
+                  className={WIDE_ONLY}
                 />
               )}
               {isColVisible("invoice_count") && (
@@ -286,29 +387,42 @@ export default function Customers() {
                 />
               )}
               {(canEdit || canDelete) && (
-                <TableCell className="w-[100px] font-medium text-sm text-muted-foreground">
+                <TableCell
+                  className={cn(WIDE_ONLY, "w-[100px] font-medium text-sm text-muted-foreground")}
+                >
                   {t("common.actions")}
                 </TableCell>
               )}
             </TableRow>
           </TableHeader>
           <TableBody>
-            {sorted.length === 0 && (
+            {loaded && sorted.length === 0 && (
               <TableRow>
                 <TableCell colSpan={visibleColCount} className="p-0">
-                  <EmptyState
-                    icon={Users}
-                    title={t("customers.empty_title")}
-                    description={t("customers.empty_description")}
-                    actionLabel={t("customers.add_customer")}
-                    onAction={canCreate ? () => navigate("/customers/new") : undefined}
-                  />
+                  {hasFilters ? (
+                    <EmptyState
+                      icon={SearchX}
+                      title={t("customers.no_matches_title")}
+                      description={t("customers.no_matches_filters")}
+                      actionLabel={t("common.clear_all")}
+                      onAction={clearFilters}
+                    />
+                  ) : (
+                    <EmptyState
+                      icon={Users}
+                      title={t("customers.empty_title")}
+                      description={t("customers.empty_description")}
+                      actionLabel={t("customers.add_customer")}
+                      onAction={canCreate ? () => navigate("/customers/new") : undefined}
+                    />
+                  )}
                 </TableCell>
               </TableRow>
             )}
             {sorted.map((c: any) => (
               <TableRow
                 key={c.id}
+                data-state={selected.has(c.id) ? "selected" : undefined}
                 className={cn(
                   "cursor-pointer hover:bg-accent/50 transition-colors",
                   highlightId === c.id && "row-just-created",
@@ -319,16 +433,32 @@ export default function Customers() {
                   <TableCell className="w-10" onClick={(e) => e.stopPropagation()}>
                     <Checkbox
                       checked={selected.has(c.id)}
+                      aria-label={t("common.select_row", { name: c.name })}
                       onCheckedChange={() => toggleSelect(c.id)}
                     />
                   </TableCell>
                 )}
-                {isColVisible("name") && <TableCell className="font-medium">{c.name}</TableCell>}
+                {isColVisible("name") && (
+                  <TableCell className={cn(MAIN_COLUMN, WRAPPED, "font-medium")}>
+                    {c.name}
+                    {c.contact_person && (
+                      <div className="text-xs font-normal text-muted-foreground">
+                        {c.contact_person}
+                      </div>
+                    )}
+                    {c.email && <PhoneLine>{c.email}</PhoneLine>}
+                    {c.phone && <PhoneLine>{c.phone}</PhoneLine>}
+                  </TableCell>
+                )}
                 {isColVisible("email") && (
-                  <TableCell className="text-muted-foreground">{c.email || "-"}</TableCell>
+                  <TableCell className={cn(WIDE_ONLY, WRAPPED, "text-muted-foreground")}>
+                    {c.email || "-"}
+                  </TableCell>
                 )}
                 {isColVisible("phone") && (
-                  <TableCell className="text-muted-foreground">{c.phone || "-"}</TableCell>
+                  <TableCell className={cn(WIDE_ONLY, "text-muted-foreground")}>
+                    {c.phone || "-"}
+                  </TableCell>
                 )}
                 {isColVisible("invoice_count") && (
                   <TableCell
@@ -340,7 +470,7 @@ export default function Customers() {
                         className="text-primary hover:underline"
                         onClick={() =>
                           navigate(
-                            `/invoices?customer_id=${c.id}&customer_name=${encodeURIComponent(c.name)}`,
+                            `/invoices/all?customer_id=${encodeURIComponent(c.id)}&customer_name=${encodeURIComponent(c.name)}`,
                           )
                         }
                       >
@@ -349,10 +479,15 @@ export default function Customers() {
                     ) : (
                       <span className="text-muted-foreground">0</span>
                     )}
+                    {c.credit_note_count > 0 && (
+                      <span className="block text-xs text-muted-foreground">
+                        {plural("invoices.credit_note_count", c.credit_note_count)}
+                      </span>
+                    )}
                   </TableCell>
                 )}
                 {(canEdit || canDelete) && (
-                  <TableCell onClick={(e) => e.stopPropagation()}>
+                  <TableCell className={WIDE_ONLY} onClick={(e) => e.stopPropagation()}>
                     <div className="flex gap-1">
                       {canEdit && (
                         <Button
@@ -389,7 +524,7 @@ export default function Customers() {
             variant="outline"
             size="sm"
             disabled={page <= 1}
-            onClick={() => setPage(page - 1)}
+            onClick={() => change({ page: page - 1 })}
           >
             {t("common.previous")}
           </Button>
@@ -400,7 +535,7 @@ export default function Customers() {
             variant="outline"
             size="sm"
             disabled={page >= totalPages}
-            onClick={() => setPage(page + 1)}
+            onClick={() => change({ page: page + 1 })}
           >
             {t("common.next")}
           </Button>
@@ -423,7 +558,7 @@ export default function Customers() {
       <ConfirmDialog
         open={batchDeleteOpen}
         onOpenChange={setBatchDeleteOpen}
-        title={t("customers.batch_delete_title", { count: selected.size })}
+        title={plural("customers.batch_delete_title", selected.size)}
         description={t("customers.batch_delete_description")}
         confirmLabel={t("common.delete")}
         variant="destructive"
@@ -435,7 +570,7 @@ export default function Customers() {
         resource="customers"
         open={importOpen}
         onOpenChange={setImportOpen}
-        onImported={fetchCustomers}
+        onImported={refresh}
       />
     </div>
   );

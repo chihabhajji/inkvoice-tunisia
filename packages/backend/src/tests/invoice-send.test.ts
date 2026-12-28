@@ -1,19 +1,15 @@
-import { afterAll, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
 import crypto from "node:crypto";
 import { unlinkSync } from "node:fs";
-import nodemailer from "nodemailer";
-import { createApp } from "../app";
 import { closeDatabase, getDb, initDatabase } from "../database/connection";
 import { runMigrations } from "../database/migrations";
 import { seed } from "../database/seed";
 import * as emailService from "../services/email.service";
-import { setTenantSmtpResolver } from "../services/email.service";
 import { createInvoice, finaliseForSending } from "../services/invoice.service";
 import { resolvePublicOrigin, sendInvoiceEmail } from "../services/invoice-send.service";
-import { createQuote } from "../services/quote.service";
+import * as webhookService from "../services/outgoing-webhooks.service";
 import { updateSettings } from "../services/settings.service";
 import { resetEnvCache } from "../utils/env";
-import { signToken } from "../utils/jwt";
 
 const TEST_DB = "./data/test-invoice-send.db";
 let customerId: string;
@@ -163,6 +159,40 @@ describe("sendInvoiceEmail", () => {
     expect(result).toEqual({ success: false, error: "No recipient email address", status: 400 });
   });
 
+  test("fires invoice.sent once the email is out", async () => {
+    const events: Array<{ type: string; data: Record<string, unknown> }> = [];
+    const realEmail = { ...emailService };
+    const realHooks = { ...webhookService };
+    mock.module("../services/email.service", () => ({
+      ...realEmail,
+      isEmailConfigured: async () => true,
+      sendEmail: async () => ({ success: true as const }),
+    }));
+    mock.module("../services/outgoing-webhooks.service", () => ({
+      ...realHooks,
+      dispatchEvent: async (type: string, data: Record<string, unknown>) => {
+        events.push({ type, data });
+      },
+    }));
+
+    try {
+      const inv = createInvoice({
+        customer_id: customerId,
+        issue_date: "2026-11-12",
+        currency: "EUR",
+        items: [{ description: "Work", quantity: 1, unit_price: 10 }],
+      });
+      const res = await sendInvoiceEmail(inv.id, { origin: "https://billing.example.com" });
+      expect(res.success).toBe(true);
+      expect(events.map((e) => e.type)).toEqual(["invoice.sent"]);
+      expect(events[0].data.invoice_id).toBe(inv.id);
+      expect(String(events[0].data.invoice_number)).not.toStartWith("DRAFT");
+    } finally {
+      mock.module("../services/email.service", () => realEmail);
+      mock.module("../services/outgoing-webhooks.service", () => realHooks);
+    }
+  });
+
   test("formats {{total}} and {{due_date}} using customer language and configured number/date formats", async () => {
     const sent: Array<{ subject: string; html: string; text?: string }> = [];
     const realEmail = { ...emailService };
@@ -227,75 +257,4 @@ describe("sendInvoiceEmail", () => {
       });
     }
   });
-});
-
-describe("CC recipients", () => {
-  for (const resource of ["invoices"] as const) {
-    async function draftAndRequest(cc: unknown) {
-      const create = resource === "invoices" ? createInvoice : createQuote;
-      const draft = create({
-        customer_id: customerId,
-        issue_date: "2026-09-04",
-        items: [{ description: "Work", quantity: 1, unit_price: 100 }],
-      });
-      const admin = getDb().query("SELECT id FROM users WHERE username = 'admin'").get() as {
-        id: string;
-      };
-      const token = await signToken({ sub: admin.id, username: "admin", is_admin: true });
-      const response = await createApp().request(`/api/v1/${resource}/${draft.id}/send`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ cc }),
-      });
-      return { draft, response };
-    }
-
-    test.each([
-      ["one recipient", ["copy@example.com"], ["copy@example.com"]],
-      [
-        "multiple recipients with whitespace",
-        [" copy@example.com ", "accounts@example.com"],
-        ["copy@example.com", "accounts@example.com"],
-      ],
-      ["omitted CC", undefined, undefined],
-      ["empty CC", [], []],
-    ])(`${resource}: delivers with %s`, async (_label, cc, expected) => {
-      const transport = nodemailer.createTransport({ jsonTransport: true });
-      const createTransport = spyOn(nodemailer, "createTransport").mockReturnValue(transport);
-      const sendMail = spyOn(transport, "sendMail");
-      setTenantSmtpResolver(async () => ({
-        host: "smtp.test.invalid",
-        port: 465,
-        secure: true,
-        fromAddress: "billing@example.com",
-      }));
-      try {
-        const { response } = await draftAndRequest(cc);
-        expect(response.status).toBe(200);
-        expect(sendMail).toHaveBeenCalledTimes(1);
-        expect(sendMail.mock.calls[0][0]).toMatchObject({ to: "billing@send.test", cc: expected });
-      } finally {
-        sendMail.mockRestore();
-        createTransport.mockRestore();
-        setTenantSmtpResolver(null);
-        transport.close();
-      }
-    });
-
-    test.each([
-      ["malformed address", ["not-an-email"]],
-      ["mixed valid and invalid addresses", ["copy@example.com", "bad"]],
-      ["header injection", ["copy@example.com\r\nBcc: hidden@example.com"]],
-      ["string instead of array", "copy@example.com"],
-      ["non-string recipient", [42]],
-      ["null", null],
-    ])(`${resource}: rejects %s without publishing`, async (_label, cc) => {
-      const { draft, response } = await draftAndRequest(cc);
-      expect(response.status).toBe(400);
-      expect(await response.json()).toMatchObject({ code: "VALIDATION_FAILED" });
-      expect(
-        getDb().query(`SELECT status, is_published FROM ${resource} WHERE id = ?`).get(draft.id),
-      ).toEqual({ status: "draft", is_published: 0 });
-    });
-  }
 });

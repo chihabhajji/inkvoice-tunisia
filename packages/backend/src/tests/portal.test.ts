@@ -5,6 +5,8 @@ import { createApp } from "../app";
 import { closeDatabase, getDb, initDatabase } from "../database/connection";
 import { runMigrations } from "../database/migrations";
 import { seed } from "../database/seed";
+import { setPortalOnlinePaymentChecker } from "../routes/public";
+import { getAllSettings, updateSettings } from "../services/settings.service";
 import { resetEnvCache } from "../utils/env";
 
 const TEST_DB = "./data/test-portal.db";
@@ -120,6 +122,103 @@ describe("portal access toggle", () => {
   });
 });
 
+describe("portal invoices", () => {
+  test("each has what is still open, less payments and credit notes", async () => {
+    const list = async () => {
+      const res = await app.request(`/api/v1/public/portal/${portalToken}`);
+      const { data } = (await res.json()) as any;
+      return data.invoices.map((i: any) => [i.total, i.open_amount]);
+    };
+    expect(await list()).toEqual([
+      [100, 100],
+      [100, 100],
+    ]);
+    await authed(`/api/v1/invoices/${invoiceId}/payments`, {
+      method: "POST",
+      body: JSON.stringify({ amount: 30, payment_date: "2026-02-20" }),
+    });
+    const note = await authed(`/api/v1/invoices/${invoice2Id}/credit-note`, { method: "POST" });
+    const noteId = ((await note.json()) as any).data.id;
+    await authed(`/api/v1/invoices/${noteId}/mark-sent`, { method: "POST" });
+    // Newest first: the credit note, the invoice it credits in full, the one partly paid.
+    expect(await list()).toEqual([
+      [-100, 0],
+      [100, 0],
+      [100, 70],
+    ]);
+  });
+});
+
+describe("what the portal shows of an invoice", () => {
+  const portal = async () =>
+    ((await (await app.request(`/api/v1/public/portal/${portalToken}`)).json()) as any).data;
+  const listed = async (id: string) => (await portal()).invoices.find((i: any) => i.id === id);
+
+  test("whose portal it is: the name and logo of the business, and no other setting", async () => {
+    const before = getAllSettings();
+    const logo = "data:image/png;base64,iVBORw0KGgo=";
+    updateSettings({ company_name: "Northlight Studio", company_logo: logo });
+    expect((await portal()).settings).toEqual({
+      company_name: "Northlight Studio",
+      company_logo: logo,
+    });
+    updateSettings({ company_name: "", company_logo: "" });
+    expect((await portal()).settings).toEqual({ company_name: "", company_logo: "" });
+    updateSettings({ company_name: before.company_name, company_logo: before.company_logo });
+  });
+
+  test("a credit note has its type", async () => {
+    const { invoices } = await portal();
+    expect(invoices.map((i: any) => i.type)).toEqual(["credit_note", "invoice", "invoice"]);
+  });
+
+  test("its public link while that works, else a link for this portal alone", async () => {
+    // Marked as sent by hand: nobody has shared it yet.
+    const own = (await listed(invoiceId)).share_token;
+    expect(own).toStartWith(`${invoiceId}.`);
+
+    await authed(`/api/v1/invoices/${invoiceId}/publish`, { method: "POST" });
+    const { share_token } = await listed(invoiceId);
+    const link = `/api/v1/public/invoices/${share_token}`;
+    expect((await app.request(link)).status).toBe(200);
+
+    await authed(`/api/v1/invoices/${invoiceId}/unpublish`, { method: "POST" });
+    expect((await app.request(link)).status).toBe(404);
+    // Taken back, it doesn't open here either.
+    expect((await listed(invoiceId)).share_token).toBeNull();
+    expect((await app.request(`/api/v1/public/invoices/${own}`)).status).toBe(404);
+
+    // A voided invoice stays in the list, without the link it had.
+    await authed(`/api/v1/invoices/${invoiceId}/publish`, { method: "POST" });
+    getDb().run("UPDATE invoices SET status = 'voided' WHERE id = ?", [invoiceId]);
+    expect((await app.request(link)).status).toBe(404);
+    expect((await listed(invoiceId)).share_token).toBeNull();
+    getDb().run("UPDATE invoices SET status = 'partially_paid' WHERE id = ?", [invoiceId]);
+    expect((await listed(invoiceId)).share_token).toBe(share_token);
+  });
+
+  test("whether a card can be saved: with Stripe on, or where the portal takes payments", async () => {
+    expect((await portal()).save_card_offered).toBe(false);
+    setPortalOnlinePaymentChecker(() => true);
+    expect(await portal()).toMatchObject({ stripe_enabled: true, save_card_offered: true });
+    setPortalOnlinePaymentChecker(null);
+
+    process.env.STRIPE_SECRET_KEY = "sk_test";
+    process.env.STRIPE_WEBHOOK_SECRET = "whsec_test";
+    resetEnvCache();
+    try {
+      expect((await portal()).save_card_offered).toBe(false);
+      getDb().run("INSERT OR REPLACE INTO settings (key, value) VALUES ('stripe_enabled', 'true')");
+      expect(await portal()).toMatchObject({ stripe_enabled: false, save_card_offered: true });
+    } finally {
+      delete process.env.STRIPE_SECRET_KEY;
+      delete process.env.STRIPE_WEBHOOK_SECRET;
+      resetEnvCache();
+      getDb().run("DELETE FROM settings WHERE key = 'stripe_enabled'");
+    }
+  });
+});
+
 describe("portal year-zip download", () => {
   test("returns a non-empty zip for a year with invoices", async () => {
     const res = await app.request(`/api/v1/public/portal/${portalToken}/invoices.zip?year=2026`);
@@ -194,6 +293,13 @@ describe("invoice comment thread", () => {
     expect(data.data.length).toBe(2);
     expect(data.data[0].author_type).toBe("customer");
     expect(data.data[1].author_type).toBe("staff");
+  });
+
+  test("the list of invoices has the number of messages of each", async () => {
+    const res = await app.request(`/api/v1/public/portal/${portalToken}`);
+    const { data } = (await res.json()) as any;
+    const count = (id: string) => data.invoices.find((i: any) => i.id === id).message_count;
+    expect([count(invoiceId), count(invoice2Id)]).toEqual([2, 0]);
   });
 
   test("rejects empty comment body", async () => {

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { getDb } from "../database/connection";
 import type { PaginatedResponse } from "../types/common";
 import type { Product } from "../types/product";
+import { foundIn, searchPattern } from "../utils/search-text";
 
 interface ProductListParams {
   category?: string;
@@ -26,9 +27,10 @@ export function listProducts(params: ProductListParams): PaginatedResponse<Produ
     conditions.push("is_active = ?");
     queryParams.push(active === "true" ? 1 : 0);
   }
-  if (search) {
-    conditions.push("(name LIKE ? OR sku LIKE ?)");
-    queryParams.push(`%${search}%`, `%${search}%`);
+  const pattern = searchPattern(search);
+  if (pattern) {
+    conditions.push(`(${foundIn("name")} OR ${foundIn("sku")})`);
+    queryParams.push(pattern, pattern);
   }
 
   const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
@@ -47,6 +49,38 @@ export function listProducts(params: ProductListParams): PaginatedResponse<Produ
     limit,
     totalPages: Math.ceil(countRow.count / limit),
   };
+}
+
+export interface ProductCounts {
+  /** Products that match the search, per category name. A category filter is not applied. */
+  by_category: Record<string, number>;
+  /** Every product, with no filter applied. */
+  total: number;
+}
+
+/**
+ * The numbers behind the product list's category tabs under the search in
+ * effect, and how big the whole list is.
+ */
+export function countProducts(params: { search?: string }): ProductCounts {
+  const db = getDb();
+  const conditions: string[] = [];
+  const queryParams: string[] = [];
+  const pattern = searchPattern(params.search);
+  if (pattern) {
+    conditions.push(`(${foundIn("name")} OR ${foundIn("sku")})`);
+    queryParams.push(pattern, pattern);
+  }
+  const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+  const rows = db
+    .query(`SELECT category, COUNT(*) as count FROM products ${where} GROUP BY category`)
+    .all(...queryParams) as { category: string | null; count: number }[];
+  const by_category: Record<string, number> = {};
+  for (const row of rows) {
+    if (row.category) by_category[row.category] = row.count;
+  }
+  const all = db.query("SELECT COUNT(*) as count FROM products").get() as { count: number };
+  return { by_category, total: all.count };
 }
 
 interface ProductExportRow extends Product {
@@ -71,9 +105,10 @@ export function listProductsForExport(params: {
     conditions.push("p.is_active = ?");
     queryParams.push(params.active === "true" ? 1 : 0);
   }
-  if (params.search) {
-    conditions.push("(p.name LIKE ? OR p.sku LIKE ?)");
-    queryParams.push(`%${params.search}%`, `%${params.search}%`);
+  const pattern = searchPattern(params.search);
+  if (pattern) {
+    conditions.push(`(${foundIn("p.name")} OR ${foundIn("p.sku")})`);
+    queryParams.push(pattern, pattern);
   }
 
   const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
@@ -141,11 +176,14 @@ export function updateProduct(id: string, data: Partial<Product>): Product | nul
 
 export function deleteProduct(id: string): { success: boolean; error?: string } {
   const db = getDb();
-  const usedInInvoices = db
-    .query("SELECT COUNT(*) as count FROM invoice_items WHERE product_id = ?")
-    .get(id) as { count: number };
+  const used = db
+    .query(
+      `SELECT 1 FROM invoice_items WHERE product_id = ?1
+       UNION ALL SELECT 1 FROM quote_items WHERE product_id = ?1 LIMIT 1`,
+    )
+    .get(id);
 
-  if (usedInInvoices.count > 0) {
+  if (used) {
     // Soft delete
     db.run("UPDATE products SET is_active = 0, updated_at = datetime('now') WHERE id = ?", [id]);
     return { success: true };

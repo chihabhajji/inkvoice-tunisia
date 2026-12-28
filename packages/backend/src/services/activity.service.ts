@@ -13,6 +13,7 @@ export interface ActivityEntry {
   created_at: string;
 }
 
+/** Notes what somebody did. Gives the id of the entry. */
 export function logActivity(entry: {
   user_id?: string | null;
   user_name?: string | null;
@@ -20,7 +21,7 @@ export function logActivity(entry: {
   resource_type: string;
   resource_id?: string | null;
   metadata?: Record<string, unknown>;
-}): void {
+}): string | null {
   try {
     const db = getDb();
     const id = crypto.randomBytes(16).toString("hex");
@@ -36,23 +37,82 @@ export function logActivity(entry: {
         entry.metadata ? JSON.stringify(entry.metadata) : null,
       ],
     );
+    return id;
   } catch {
     // Fire-and-forget: don't let logging failures break the main operation
+    return null;
   }
+}
+
+/** Adds what became known after an entry was made, such as an email that failed. */
+export function addToActivity(id: string | null, metadata: Record<string, unknown>): void {
+  if (!id) return;
+  getDb().run(
+    "UPDATE activity_log SET metadata = json_patch(COALESCE(metadata, '{}'), ?) WHERE id = ?",
+    [JSON.stringify(metadata), id],
+  );
+}
+
+/**
+ * An edit of a document. The form saves a draft a moment after every change, so
+ * one person's edits in a row are one entry, at the time of the latest. Whoever
+ * works in another person's account under a name of their own is not that person.
+ */
+export function logEdit(entry: {
+  user_id?: string | null;
+  user_name?: string | null;
+  resource_type: string;
+  resource_id: string;
+  metadata?: Record<string, unknown>;
+}): void {
+  try {
+    const db = getDb();
+    const latest = db
+      .query(
+        `SELECT id, user_id, user_name, action, created_at > datetime('now', '-1 hour') AS recent
+         FROM activity_log WHERE resource_type = ? AND resource_id = ?
+         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      )
+      .get(entry.resource_type, entry.resource_id) as {
+      id: string;
+      user_id: string | null;
+      user_name: string | null;
+      action: string;
+      recent: number;
+    } | null;
+    const samePerson = latest?.user_id === entry.user_id && latest?.user_name === entry.user_name;
+    if (latest?.recent && latest.action === "updated" && samePerson) {
+      db.run("DELETE FROM activity_log WHERE id = ?", [latest.id]);
+    }
+  } catch {
+    // As in logActivity: the edit itself is saved.
+  }
+  logActivity({ ...entry, action: "updated" });
 }
 
 export function listActivity(params: {
   user_id?: string;
   resource_type?: string;
+  /** One action, or several separated by commas. */
   action?: string;
   date_from?: string;
   date_to?: string;
+  /** Only these resource types are returned. Omit for no restriction. */
+  resource_types?: string[];
   page: number;
   limit: number;
 }): PaginatedResponse<ActivityEntry> {
   const db = getDb();
   const conditions: string[] = [];
   const queryParams: string[] = [];
+
+  if (params.resource_types) {
+    if (params.resource_types.length === 0) {
+      return { items: [], total: 0, page: params.page, limit: params.limit, totalPages: 0 };
+    }
+    conditions.push(`resource_type IN (${params.resource_types.map(() => "?").join(", ")})`);
+    queryParams.push(...params.resource_types);
+  }
 
   if (params.user_id) {
     conditions.push("user_id = ?");
@@ -62,9 +122,10 @@ export function listActivity(params: {
     conditions.push("resource_type = ?");
     queryParams.push(params.resource_type);
   }
-  if (params.action) {
-    conditions.push("action = ?");
-    queryParams.push(params.action);
+  const actions = (params.action ?? "").split(",").filter(Boolean);
+  if (actions.length) {
+    conditions.push(`action IN (${actions.map(() => "?").join(", ")})`);
+    queryParams.push(...actions);
   }
   if (params.date_from) {
     conditions.push("created_at >= ?");

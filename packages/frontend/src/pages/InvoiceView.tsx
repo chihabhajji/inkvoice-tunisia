@@ -2,13 +2,17 @@ import {
   Ban,
   Braces,
   CheckCircle,
+  CircleMinus,
   ClipboardList,
+  Clock,
   Copy,
+  Download,
   Eye,
   FileText,
   Globe,
   Layers,
   Loader2,
+  MessageCircleWarning,
   MoreHorizontal,
   Pencil,
   Printer,
@@ -16,19 +20,39 @@ import {
   Send,
   Share2,
   Trash2,
+  Undo2,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
-import { api } from "@/api/client";
+import { ApiError, api } from "@/api/client";
+import { DocumentFrame } from "@/components/DocumentFrame";
+import { type TaxSummaryRow, taxSummaryLabel } from "@/components/invoice-form/types";
+import { ConfirmationCheckbox } from "@/components/invoices/ConfirmationCheckbox";
 import { ConsolidateInvoiceDialog } from "@/components/invoices/ConsolidateInvoiceDialog";
+import { CreditNoteDialog } from "@/components/invoices/CreditNoteDialog";
+import { DisputeDialog } from "@/components/invoices/DisputeDialog";
+import { DocumentText } from "@/components/invoices/DocumentText";
 import { InvoiceDeliveryPanel } from "@/components/invoices/InvoiceDeliveryDialog";
+import { InvoiceFilesCard } from "@/components/invoices/InvoiceFilesCard";
+import { InvoiceMessagesCard } from "@/components/invoices/InvoiceMessagesCard";
+import { InvoiceNotices, Notice } from "@/components/invoices/InvoiceNotices";
+import { useInvoiceNumberLabel } from "@/components/invoices/InvoiceNumber";
+import { DisputedBadge, invoiceStatusKey } from "@/components/invoices/InvoiceStatus";
+import { LinesTable } from "@/components/invoices/LinesTable";
 import { PaymentHistory } from "@/components/invoices/PaymentHistory";
 import { RecordPaymentDialog } from "@/components/invoices/RecordPaymentDialog";
-import { Breadcrumbs } from "@/components/shared/Breadcrumbs";
+import { CardFeeRefund, RefundDialog } from "@/components/invoices/RefundDialog";
+import { WriteOffDialog } from "@/components/invoices/WriteOffDialog";
+import { usePageTrail } from "@/components/layout/page-trail";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
+import { CustomFieldRows } from "@/components/shared/CustomFieldValues";
+import { ExchangeRateDialog } from "@/components/shared/ExchangeRateDialog";
+import { RecordPending } from "@/components/shared/LoadFailed";
 import { paymentTermsLabel } from "@/components/shared/PaymentTermsPicker";
-import { TagInput } from "@/components/shared/TagInput";
+import { RecordTags } from "@/components/shared/RecordTags";
+import { SentRemindersCard } from "@/components/shared/SentRemindersCard";
+import { StatusBadge } from "@/components/shared/StatusBadge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -41,31 +65,46 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Separator } from "@/components/ui/separator";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
 import { useCan } from "@/hooks/use-can";
+import { useConfirmationChoice } from "@/hooks/use-confirmation-choice";
+import { useCustomFields } from "@/hooks/use-custom-fields";
+import { usePdfDownload } from "@/hooks/use-pdf-download";
+import { usePlural } from "@/hooks/use-plural";
+import { useReloadOnReturn } from "@/hooks/use-reload-on-return";
 import { useTranslation } from "@/i18n";
-import { isInvoiceFormEditable, STATUS_COLORS } from "@/lib/constants";
+import { isInvoiceFormEditable } from "@/lib/constants";
+import { copyText } from "@/lib/copy-text";
+import { serverTime, toLocalIsoDate } from "@/lib/date";
+import { PRINT_STYLE } from "@/lib/document-frame";
 import { formatApiError } from "@/lib/format-api-error";
+import { isDraftNumber } from "@/lib/invoice-number";
+import { listPath } from "@/lib/list-address";
+import { toastPayment } from "@/lib/payment-confirmation";
+import type { DiscountOffer } from "@/lib/portal-payment";
 import { pushRecentlyViewed } from "@/lib/recently-viewed";
-import { formatCurrency, formatDate } from "@/lib/utils";
+import { cn, formatCurrency, formatDate, formatNumber } from "@/lib/utils";
+import { useSettingsStore } from "@/stores/settings.store";
 
 interface Props {
   onBack: () => void;
 }
 
 export default function InvoiceView({ onBack }: Props) {
+  const customFields = useCustomFields();
   const { t } = useTranslation();
-  const can = useCan();
+  const plural = usePlural();
+  const numberLabel = useInvoiceNumberLabel();
+  const baseCurrency = useSettingsStore(
+    (s) => s.settings.base_currency || s.settings.currency || "USD",
+  );
+  const mayDo = useCan();
   const { id } = useParams();
   const navigate = useNavigate();
   const [invoice, setInvoice] = useState<any>(null);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  // In the trash an invoice can only be read, restored and deleted for good.
+  const inTrash = !!invoice?.deleted_at;
+  const can: typeof mayDo = (resource, action) => !inTrash && mayDo(resource, action);
   const [confirmAction, setConfirmAction] = useState<{
     type: string;
     title: string;
@@ -78,40 +117,81 @@ export default function InvoiceView({ onBack }: Props) {
   const [creditNotes, setCreditNotes] = useState<any[]>([]);
   const [payments, setPayments] = useState<any[]>([]);
   const [paymentDialogOpen, setPaymentDialogOpen] = useState(false);
+  const confirmation = useConfirmationChoice(invoice?.recipients);
   const [sendDialogOpen, setSendDialogOpen] = useState(false);
   const [consolidateOpen, setConsolidateOpen] = useState(false);
+  // How many drafts (up to two) the customer has, so Consolidate can say
+  // up front that it needs two; null while unknown.
+  const [customerDrafts, setCustomerDrafts] = useState<number | null>(null);
+  const [creditNoteOpen, setCreditNoteOpen] = useState(false);
+  const [refundOpen, setRefundOpen] = useState(false);
+  const [writeOffOpen, setWriteOffOpen] = useState(false);
+  const [disputeOpen, setDisputeOpen] = useState(false);
+  const [rateOpen, setRateOpen] = useState(false);
   const [tags, setTags] = useState<string[]>([]);
   const [tagSuggestions, setTagSuggestions] = useState<string[]>([]);
   const printIframeRef = useRef<HTMLIFrameElement>(null);
 
-  const fetchInvoice = useCallback(() => {
-    api.getInvoice(id!).then((r) => {
-      setInvoice(r.data);
-      setTags(r.data.tags || []);
-      if (r.data.invoice_number) {
-        pushRecentlyViewed({
-          type: "invoice",
-          id: id!,
-          label: r.data.invoice_number,
-          sublabel: r.data.customer?.name ?? undefined,
-        });
-      }
-      if (r.data.type !== "credit_note") {
-        api.listCreditNotes(id!).then((cn) => setCreditNotes(cn.data));
-      }
-      api.listPayments(id!).then((p) => setPayments(p.data));
-    });
+  // An answer that a newer read or a change of the tags has overtaken is old.
+  const reads = useRef(0);
+  const tagChanges = useRef(0);
+
+  const fetchInvoice = useCallback(async () => {
+    reads.current += 1;
+    const read = reads.current;
+    const changes = tagChanges.current;
+    const r = await api.getInvoice(id!);
+    if (read !== reads.current) return;
+    setInvoice(r.data);
+    if (changes === tagChanges.current) setTags(r.data.tags || []);
+    if (r.data.invoice_number) {
+      pushRecentlyViewed({
+        type: "invoice",
+        id: id!,
+        label: r.data.invoice_number,
+        sublabel: r.data.customer?.name ?? undefined,
+      });
+    }
+    await Promise.all([
+      r.data.type !== "credit_note" &&
+        api.listCreditNotes(id!).then((cn) => setCreditNotes(cn.data)),
+      api.listPayments(id!).then((p) => setPayments(p.data)),
+    ]);
   }, [id]);
 
   useEffect(() => {
-    fetchInvoice();
+    fetchInvoice().catch(setLoadError);
   }, [fetchInvoice]);
+  useReloadOnReturn(fetchInvoice, !!invoice);
 
   useEffect(() => {
     api.listTags().then((r) => setTagSuggestions(r.data.map((t) => t.name)));
   }, []);
 
+  // A credit note follows its invoice.
+  const canChangeRate = can("invoices", "update") && !invoice?.reference_invoice_id;
+
+  const canConsolidate =
+    invoice?.status === "draft" && invoice.type === "invoice" && can("invoices", "create");
+  const draftCustomerId = canConsolidate ? (invoice.customer?.id as string | undefined) : undefined;
+  useEffect(() => {
+    setCustomerDrafts(null);
+    if (!draftCustomerId) return;
+    let stale = false;
+    api
+      .listInvoices({ status: "draft", type: "invoice", customer_id: draftCustomerId, limit: "2" })
+      .then((r) => {
+        if (!stale) setCustomerDrafts(((r.data as any).items || []).length);
+      })
+      .catch(() => {});
+    return () => {
+      stale = true;
+    };
+  }, [draftCustomerId, invoice?.id]);
+  const consolidateBlocked = customerDrafts !== null && customerDrafts < 2;
+
   const handleTagsChange = (next: string[]) => {
+    tagChanges.current += 1;
     setTags(next);
     api.updateInvoiceTags(id!, next).catch((err) => {
       toast.error(formatApiError(err, t));
@@ -120,46 +200,84 @@ export default function InvoiceView({ onBack }: Props) {
     });
   };
 
-  if (!invoice) {
-    return (
-      <div className="flex justify-center py-12" role="status">
-        <div className="animate-spin h-8 w-8 border-4 border-primary border-t-transparent rounded-full" />
-        <span className="sr-only">{t("common.loading")}</span>
-      </div>
-    );
-  }
+  usePageTrail(
+    invoice
+      ? [
+          { label: t("nav.invoices"), href: listPath("/invoices/all") },
+          {
+            label: numberLabel(invoice.invoice_number),
+          },
+        ]
+      : null,
+  );
+
+  const pdfDownload = usePdfDownload();
+  const [downloading, setDownloading] = useState(false);
+
+  if (!invoice) return <RecordPending error={loadError} />;
+
+  // Payments, a discount or credit notes took something off the total.
+  const showBalance =
+    invoice.type !== "credit_note" &&
+    !["draft", "voided"].includes(invoice.status) &&
+    invoice.open_amount !== invoice.total;
+  const isOpen = ["sent", "partially_paid", "overdue"].includes(invoice.status);
+  const offer: DiscountOffer | null = invoice.discount_offer;
+
+  // The texts that name the document, in the words of a credit note where it is one.
+  const words = (key: string) =>
+    t(invoice.type === "credit_note" ? `invoices.on_credit_note.${key}` : `invoices.${key}`);
 
   const executeAction = async () => {
     if (!confirmAction) return;
     setActionLoading(true);
     try {
       if (confirmAction.type === "mark-sent") {
-        await api.markSent(id!);
-        toast.success(t("invoices.batch_success", { count: 1, action: "marked as sent" }));
+        // It has its real number from here on.
+        const { data: sent } = await api.markSent(id!);
+        toast.success(t("invoices.toast_marked_sent", { number: sent.invoice_number }));
         fetchInvoice();
       } else if (confirmAction.type === "publish") {
         await api.publishInvoice(id!);
-        toast.success(t("invoices.batch_success", { count: 1, action: "published" }));
+        toast.success(t("invoices.toast_published", { number: invoice.invoice_number }));
         fetchInvoice();
       } else if (confirmAction.type === "unpublish") {
         await api.unpublishInvoice(id!);
-        toast.success(t("invoices.batch_success", { count: 1, action: "unpublished" }));
+        toast.success(t("invoices.toast_unpublished", { number: invoice.invoice_number }));
         fetchInvoice();
       } else if (confirmAction.type === "void") {
         await api.voidInvoice(id!);
-        toast.success(t("invoices.batch_success", { count: 1, action: "voided" }));
+        toast.success(t("invoices.toast_voided", { number: invoice.invoice_number }));
+        fetchInvoice();
+      } else if (confirmAction.type === "undo-write-off") {
+        await api.undoWriteOff(id!);
+        toast.success(t("invoices.toast_write_off_undone", { number: invoice.invoice_number }));
+        fetchInvoice();
+      } else if (confirmAction.type === "undo-refund") {
+        await api.undoRefund(id!);
+        toast.success(t("invoices.toast_refund_undone", { number: invoice.invoice_number }));
+        fetchInvoice();
+      } else if (confirmAction.type === "remove-dispute") {
+        await api.endDispute(id!);
+        toast.success(t("invoices.toast_dispute_removed", { number: invoice.invoice_number }));
         fetchInvoice();
       } else if (confirmAction.type === "mark-paid") {
-        await api.markPaid(id!);
-        toast.success(t("invoices.batch_success", { count: 1, action: "marked as paid" }));
+        const res = await api.markPaid(id!, confirmation.value);
+        toastPayment(
+          t("invoices.toast_marked_paid", { number: invoice.invoice_number }),
+          res.confirmation,
+          t,
+        );
         fetchInvoice();
       } else if (confirmAction.type === "mark-complete") {
         await api.markComplete(id!);
-        toast.success(t("invoices.invoice_completed"));
+        toast.success(words("invoice_completed"));
         fetchInvoice();
       } else if (confirmAction.type === "delete") {
         await api.deleteInvoice(id!);
-        toast.success(t("invoices.batch_success", { count: 1, action: "deleted" }));
+        toast.success(
+          t("invoices.toast_moved_to_trash", { number: numberLabel(invoice.invoice_number) }),
+        );
         onBack();
       }
     } catch (err: unknown) {
@@ -171,10 +289,39 @@ export default function InvoiceView({ onBack }: Props) {
   };
 
   const handleMarkPaid = () => {
+    confirmation.reset();
     setConfirmAction({
       type: "mark-paid",
-      title: t("invoices.mark_paid"),
-      description: t("invoices.confirm_mark_paid"),
+      title: words("mark_paid"),
+      description: words("confirm_mark_paid"),
+    });
+  };
+
+  const handleUndoWriteOff = () => {
+    setConfirmAction({
+      type: "undo-write-off",
+      title: t("write_off.confirm_undo_title"),
+      description: t("write_off.confirm_undo"),
+    });
+  };
+
+  const canUndoRefund =
+    ["paid", "complete"].includes(invoice.status) &&
+    invoice.refunded_amount > 0 &&
+    can("invoices", "update");
+  const handleUndoRefund = () => {
+    setConfirmAction({
+      type: "undo-refund",
+      title: t("refund.confirm_undo_title"),
+      description: t("refund.confirm_undo"),
+    });
+  };
+
+  const handleRemoveDispute = () => {
+    setConfirmAction({
+      type: "remove-dispute",
+      title: t("dispute.confirm_remove_title"),
+      description: t("dispute.confirm_remove"),
     });
   };
 
@@ -182,14 +329,16 @@ export default function InvoiceView({ onBack }: Props) {
     setConfirmAction({
       type: "mark-complete",
       title: t("invoices.mark_complete"),
-      description: t("invoices.confirm_mark_complete"),
+      description: words("confirm_mark_complete"),
     });
   };
 
   const handleDuplicate = async () => {
     try {
       const res = await api.duplicateInvoice(id!);
-      toast.success(t("invoices.batch_success", { count: 1, action: "duplicated" }));
+      toast.success(
+        t("invoices.toast_duplicated", { number: numberLabel(invoice.invoice_number) }),
+      );
       navigate(`/invoices/${res.data.id}`);
     } catch (err: unknown) {
       toast.error(formatApiError(err, t));
@@ -206,36 +355,45 @@ export default function InvoiceView({ onBack }: Props) {
     }
   };
 
-  const handleCreateCreditNote = async () => {
-    try {
-      const res = await api.createCreditNote(id!);
-      toast.success(t("invoices.batch_success", { count: 1, action: "credit note created" }));
-      navigate(`/invoices/${res.data.id}`);
-    } catch (err: unknown) {
-      toast.error(formatApiError(err, t));
-    }
+  const handleCreditNoteCreated = (creditNote: { id: string; invoice_number: string }) => {
+    setCreditNoteOpen(false);
+    toast.success(
+      t("invoices.credit_note_created", { number: numberLabel(creditNote.invoice_number) }),
+    );
+    navigate(`/invoices/${creditNote.id}`);
   };
 
   const handleConsolidated = (invoiceId: string) => {
     navigate(`/invoices/${invoiceId}`);
   };
 
-  const handlePublish = async () => {
+  const handleRestore = async () => {
     try {
-      await api.publishInvoice(id!);
-      toast.success(t("invoices.batch_success", { count: 1, action: "published" }));
+      await api.restoreInvoice(id!);
+      toast.success(plural("invoices.batch_done.restore", 1));
       fetchInvoice();
     } catch (err: unknown) {
       toast.error(formatApiError(err, t));
     }
   };
 
-  const copyShareLink = () => {
-    if (invoice.share_token) {
-      navigator.clipboard.writeText(
-        `${window.location.origin}/public/invoice/${invoice.share_token}`,
-      );
+  const handlePublish = async () => {
+    try {
+      await api.publishInvoice(id!);
+      toast.success(t("invoices.toast_published", { number: invoice.invoice_number }));
+      fetchInvoice();
+    } catch (err: unknown) {
+      toast.error(formatApiError(err, t));
+    }
+  };
+
+  const copyShareLink = async () => {
+    if (!invoice.share_token) return;
+    try {
+      await copyText(`${window.location.origin}/public/invoice/${invoice.share_token}`);
       toast.success(t("invoices.link_copied"));
+    } catch {
+      toast.error(t("invoices.copy_failed"));
     }
   };
 
@@ -254,17 +412,14 @@ export default function InvoiceView({ onBack }: Props) {
 
   const handlePrint = async () => {
     try {
-      const html = previewHtml || (await api.previewInvoice(id!));
-      if (!previewHtml) setPreviewHtml(html);
+      // One from before may be older than the last payment.
+      const html = (previewOpen && previewHtml) || (await api.previewInvoice(id!));
       const iframe = printIframeRef.current;
       if (!iframe) return;
       const doc = iframe.contentDocument || iframe.contentWindow?.document;
       if (!doc) return;
       const printHtml = html.includes("</head>")
-        ? html.replace(
-            "</head>",
-            "<style>@page { size: A4; margin: 5mm; } body { padding: 5mm; }</style></head>",
-          )
+        ? html.replace("</head>", `${PRINT_STYLE}</head>`)
         : html;
       doc.open();
       doc.write(printHtml);
@@ -274,246 +429,370 @@ export default function InvoiceView({ onBack }: Props) {
         iframe.contentWindow?.print();
       }, 300);
     } catch (_err: any) {
-      toast.error(t("invoices.failed_print"));
+      toast.error(words("failed_print"));
+    }
+  };
+
+  // With a PDF renderer the server prints the PDF; without one, print the preview.
+  const handleDownload = async () => {
+    setDownloading(true);
+    try {
+      await api.downloadPdf(`/invoices/${id}/pdf`);
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "PDF_RENDERER_NOT_CONFIGURED")
+        await handlePrint();
+      else toast.error(t("common.pdf_failed"));
+    } finally {
+      setDownloading(false);
     }
   };
 
   return (
     <div className="max-w-4xl space-y-6">
-      {/* Breadcrumbs */}
-      <Breadcrumbs
-        items={[
-          { label: t("nav.dashboard"), href: "/" },
-          { label: t("nav.invoices"), href: "/invoices" },
-          {
-            label: invoice.invoice_number.startsWith("DRAFT-")
-              ? `${invoice.invoice_number} (${t("invoices.status_draft")})`
-              : invoice.invoice_number,
-          },
-        ]}
-      />
-
-      {/* Header */}
-      <div className="flex items-center gap-4">
-        <div className="flex items-center gap-3 min-w-0">
-          <h1 className="text-2xl font-bold tracking-tight truncate">
-            {invoice.invoice_number.startsWith("DRAFT-") ? (
-              <span className="text-muted-foreground">{invoice.invoice_number}</span>
-            ) : (
-              invoice.invoice_number
+      {/* Header, with the invoice's tags under the title */}
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
+            <h1 className="text-[22px] leading-[30px] font-semibold tracking-[-0.01em] truncate">
+              {isDraftNumber(invoice.invoice_number) ? (
+                <span className="text-muted-foreground">{numberLabel(invoice.invoice_number)}</span>
+              ) : (
+                invoice.invoice_number
+              )}
+            </h1>
+            <StatusBadge status={invoice.status}>{t(invoiceStatusKey(invoice))}</StatusBadge>
+            <DisputedBadge since={invoice.disputed_at} />
+            {invoice.first_viewed_at && (
+              <Badge
+                variant="secondary"
+                className="border-transparent bg-success-soft text-success"
+                title={t("invoices.viewed_on", {
+                  date: formatDate(invoice.last_viewed_at || invoice.first_viewed_at),
+                })}
+              >
+                <Eye className="h-3 w-3 mr-1" />
+                {t("invoices.viewed")}
+              </Badge>
             )}
-          </h1>
-          <Badge variant="secondary" className={STATUS_COLORS[invoice.status]}>
-            {t(`invoices.status_${invoice.status}`)}
-          </Badge>
-          {invoice.first_viewed_at && (
-            <Badge
-              variant="secondary"
-              className="bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300"
-              title={t("invoices.viewed_on", {
-                date: formatDate(invoice.last_viewed_at || invoice.first_viewed_at),
-              })}
-            >
-              <Eye className="h-3 w-3 mr-1" />
-              {t("invoices.viewed")}
-            </Badge>
-          )}
-          <span className="text-sm text-muted-foreground truncate">{invoice.customer?.name}</span>
-        </div>
-
-        <div className="flex items-center gap-2 ml-auto">
-          {isInvoiceFormEditable(invoice.status) && can("invoices", "update") && (
-            <Button variant="outline" size="sm" onClick={() => navigate(`/invoices/${id}/edit`)}>
-              <Pencil className="h-4 w-4 mr-1" /> {t("common.edit")}
-            </Button>
-          )}
-          <Button variant="outline" size="sm" onClick={handlePreview}>
-            <Eye className="h-4 w-4 mr-1" /> {t("invoices.preview")}
-          </Button>
-          <Button variant="outline" size="sm" onClick={handlePrint}>
-            <Printer className="h-4 w-4 mr-1" /> {t("invoices.print")}
-          </Button>
-
-          {invoice.status === "draft" && can("invoices", "update") && (
-            <Button
-              size="sm"
-              onClick={() =>
-                setConfirmAction({
-                  type: "mark-sent",
-                  title: t("invoices.mark_sent"),
-                  description: t("invoices.confirm_mark_sent"),
-                })
-              }
-            >
-              <Send className="h-4 w-4 mr-1" /> {t("invoices.mark_sent")}
-            </Button>
-          )}
-          {["draft", "sent"].includes(invoice.status) &&
-            invoice.type !== "credit_note" &&
-            can("invoices", "publish") && (
-              <Button size="sm" variant="outline" onClick={() => setSendDialogOpen(true)}>
-                <Send className="h-4 w-4 mr-1" /> {t("invoices.send")}
-              </Button>
+            {invoice.payment_processing && invoice.status !== "paid" && (
+              <Badge
+                variant="secondary"
+                title={t("invoices.payment_processing_hint", {
+                  date: formatDate(invoice.payment_processing.since),
+                })}
+              >
+                <Clock className="h-3 w-3 mr-1" />
+                {t("invoices.payment_processing")}
+              </Badge>
             )}
-          {["sent", "partially_paid", "overdue"].includes(invoice.status) &&
-            can("invoices", "update") && (
-              <>
-                <Button size="sm" variant="outline" onClick={() => setPaymentDialogOpen(true)}>
-                  {t("invoices.record_payment")}
-                </Button>
-                <Button size="sm" onClick={handleMarkPaid}>
-                  <CheckCircle className="h-4 w-4 mr-1" /> {t("invoices.mark_paid")}
-                </Button>
-              </>
-            )}
-          {invoice.status === "paid" && can("invoices", "update") && (
-            <Button size="sm" variant="outline" onClick={handleMarkComplete}>
-              <CheckCircle className="h-4 w-4 mr-1" /> {t("invoices.mark_complete")}
-            </Button>
-          )}
+            <span className="text-sm text-muted-foreground truncate">{invoice.customer?.name}</span>
+          </div>
 
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              render={
+          {!inTrash && (
+            <div className="flex flex-wrap items-center justify-end gap-2 ml-auto">
+              {isInvoiceFormEditable(invoice) && can("invoices", "update") && (
                 <Button
                   variant="outline"
-                  size="icon"
-                  className="h-8 w-8"
-                  aria-label={t("invoices.more_actions")}
-                />
-              }
-            >
-              <MoreHorizontal className="h-4 w-4" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              {invoice.status === "draft" && can("invoices", "create") && (
-                <DropdownMenuItem onClick={() => setConsolidateOpen(true)}>
-                  <Layers className="h-4 w-4 mr-2" /> {t("invoices.consolidate")}
-                </DropdownMenuItem>
+                  size="sm"
+                  onClick={() => navigate(`/invoices/${id}/edit`)}
+                >
+                  <Pencil className="h-4 w-4 mr-1" /> {t("common.edit")}
+                </Button>
               )}
-              {can("invoices", "create") && (
-                <DropdownMenuItem onClick={handleDuplicate}>
-                  <Copy className="h-4 w-4 mr-2" /> {t("invoices.duplicate")}
-                </DropdownMenuItem>
+              <Button variant="outline" size="sm" onClick={handlePreview}>
+                <Eye className="h-4 w-4 mr-1" /> {t("invoices.preview")}
+              </Button>
+              {pdfDownload ? (
+                <Button variant="outline" size="sm" onClick={handleDownload} disabled={downloading}>
+                  <Download className="h-4 w-4 mr-1" /> {t("invoices.download_pdf")}
+                </Button>
+              ) : (
+                <Button variant="outline" size="sm" onClick={handlePrint}>
+                  <Printer className="h-4 w-4 mr-1" /> {t("invoices.print")}
+                </Button>
               )}
-              <DropdownMenuItem
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(JSON.stringify(invoice, null, 2));
-                    toast.success(t("invoices.copied_json"));
-                  } catch {
-                    toast.error(t("invoices.copy_failed"));
-                  }
-                }}
-              >
-                <Braces className="h-4 w-4 mr-2" /> {t("invoices.copy_as_json")}
-              </DropdownMenuItem>
-              {invoice.type !== "credit_note" && can("invoices", "create") && (
-                <DropdownMenuItem onClick={handleDuplicateAsQuote}>
-                  <ClipboardList className="h-4 w-4 mr-2" /> {t("invoices.duplicate_as_quote")}
-                </DropdownMenuItem>
-              )}
-              {["sent", "paid", "overdue", "complete"].includes(invoice.status) &&
-                invoice.type !== "credit_note" &&
-                can("invoices", "create") && (
-                  <DropdownMenuItem onClick={handleCreateCreditNote}>
-                    <ReceiptText className="h-4 w-4 mr-2" /> {t("invoices.create_credit_note")}
-                  </DropdownMenuItem>
-                )}
-              {invoice.status === "sent" && can("invoices", "void") && (
-                <DropdownMenuItem
+
+              {invoice.status === "draft" && can("invoices", "update") && (
+                <Button
+                  size="sm"
                   onClick={() =>
                     setConfirmAction({
-                      type: "void",
-                      title: t("invoices.void_invoice"),
-                      description: t("invoices.confirm_void"),
+                      type: "mark-sent",
+                      title: t("invoices.mark_sent"),
+                      description: [
+                        words("confirm_mark_sent"),
+                        invoice.missing_fields?.length > 0 &&
+                          t("custom_fields.missing", {
+                            fields: invoice.missing_fields.join(", "),
+                          }),
+                      ]
+                        .filter(Boolean)
+                        .join(" "),
                     })
                   }
                 >
-                  <Ban className="h-4 w-4 mr-2" /> {t("invoices.void")}
-                </DropdownMenuItem>
+                  <Send className="h-4 w-4 mr-1" /> {t("invoices.mark_sent")}
+                </Button>
               )}
-              {["sent", "partially_paid", "paid", "overdue", "complete"].includes(invoice.status) &&
-                !invoice.is_published &&
-                can("invoices", "publish") && (
-                  <DropdownMenuItem onClick={handlePublish}>
-                    <Globe className="h-4 w-4 mr-2" /> {t("invoices.publish")}
-                  </DropdownMenuItem>
+              {["draft", "sent"].includes(invoice.status) && can("invoices", "publish") && (
+                <Button size="sm" variant="outline" onClick={() => setSendDialogOpen(true)}>
+                  <Send className="h-4 w-4 mr-1" /> {t("invoices.send")}
+                </Button>
+              )}
+              {/* A bad debt can still be paid late. */}
+              {(isOpen || invoice.status === "written_off") &&
+                invoice.open_amount > 0 &&
+                can("invoices", "update") && (
+                  <Button size="sm" variant="outline" onClick={() => setPaymentDialogOpen(true)}>
+                    {t("invoices.record_payment")}
+                  </Button>
                 )}
-              {!!invoice.is_published && (
-                <>
-                  {can("invoices", "publish") && (
+              {isOpen &&
+                can("invoices", "update") &&
+                // A credit note with something to pay back asks when that went back.
+                (invoice.refundable_amount > 0 ? (
+                  <Button size="sm" onClick={() => setRefundOpen(true)}>
+                    <CheckCircle className="h-4 w-4 mr-1" /> {t("refund.mark")}
+                  </Button>
+                ) : (
+                  <Button size="sm" onClick={handleMarkPaid}>
+                    <CheckCircle className="h-4 w-4 mr-1" /> {words("mark_paid")}
+                  </Button>
+                ))}
+              {invoice.status === "paid" && can("invoices", "update") && (
+                <Button size="sm" variant="outline" onClick={handleMarkComplete}>
+                  <CheckCircle className="h-4 w-4 mr-1" /> {t("invoices.mark_complete")}
+                </Button>
+              )}
+
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={
+                    <Button
+                      variant="outline"
+                      size="icon-sm"
+                      aria-label={t("invoices.more_actions")}
+                    />
+                  }
+                >
+                  <MoreHorizontal className="h-4 w-4" />
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-auto">
+                  {canConsolidate && (
+                    <DropdownMenuItem
+                      disabled={consolidateBlocked}
+                      onClick={() => setConsolidateOpen(true)}
+                      // Dim the action, not the note that says why it is off.
+                      className="items-start data-disabled:opacity-100"
+                    >
+                      <Layers
+                        className={cn("mt-0.5 h-4 w-4 mr-2", consolidateBlocked && "opacity-50")}
+                      />
+                      <span className="flex flex-col">
+                        <span className={cn(consolidateBlocked && "opacity-50")}>
+                          {t("invoices.consolidate")}
+                        </span>
+                        {consolidateBlocked && (
+                          <span className="text-xs text-muted-foreground">
+                            {t("invoices.consolidate_needs_two")}
+                          </span>
+                        )}
+                      </span>
+                    </DropdownMenuItem>
+                  )}
+                  {/* Sent before: the customer asks for it again, or lost it. Or paid first,
+                      on a pro forma invoice, and this is the invoice for it. */}
+                  {["partially_paid", "overdue", "paid"].includes(invoice.status) &&
+                    invoice.type !== "credit_note" &&
+                    can("invoices", "publish") && (
+                      <DropdownMenuItem onClick={() => setSendDialogOpen(true)}>
+                        <Send className="h-4 w-4 mr-2" /> {t("invoices.send")}
+                      </DropdownMenuItem>
+                    )}
+                  {invoice.type !== "credit_note" && can("invoices", "create") && (
+                    <DropdownMenuItem onClick={handleDuplicate}>
+                      <Copy className="h-4 w-4 mr-2" /> {t("invoices.duplicate")}
+                    </DropdownMenuItem>
+                  )}
+                  <DropdownMenuItem
+                    onClick={async () => {
+                      try {
+                        await copyText(JSON.stringify(invoice, null, 2));
+                        toast.success(t("invoices.copied_json"));
+                      } catch {
+                        toast.error(t("invoices.copy_failed"));
+                      }
+                    }}
+                  >
+                    <Braces className="h-4 w-4 mr-2" /> {t("invoices.copy_as_json")}
+                  </DropdownMenuItem>
+                  {invoice.type !== "credit_note" && can("invoices", "create") && (
+                    <DropdownMenuItem onClick={handleDuplicateAsQuote}>
+                      <ClipboardList className="h-4 w-4 mr-2" /> {t("invoices.duplicate_as_quote")}
+                    </DropdownMenuItem>
+                  )}
+                  {["sent", "partially_paid", "paid", "overdue", "complete"].includes(
+                    invoice.status,
+                  ) &&
+                    invoice.type !== "credit_note" &&
+                    can("invoices", "create") && (
+                      <DropdownMenuItem onClick={() => setCreditNoteOpen(true)}>
+                        <ReceiptText className="h-4 w-4 mr-2" /> {t("invoices.create_credit_note")}
+                      </DropdownMenuItem>
+                    )}
+                  {isOpen &&
+                    invoice.type !== "credit_note" &&
+                    invoice.open_amount > 0 &&
+                    can("invoices", "void") && (
+                      <DropdownMenuItem onClick={() => setWriteOffOpen(true)}>
+                        <CircleMinus className="h-4 w-4 mr-2" /> {t("invoices.write_off")}
+                      </DropdownMenuItem>
+                    )}
+                  {isOpen &&
+                    invoice.type !== "credit_note" &&
+                    invoice.open_amount > 0 &&
+                    !invoice.disputed_at &&
+                    can("invoices", "update") && (
+                      <DropdownMenuItem onClick={() => setDisputeOpen(true)}>
+                        <MessageCircleWarning className="h-4 w-4 mr-2" />{" "}
+                        {t("invoices.mark_disputed")}
+                      </DropdownMenuItem>
+                    )}
+                  {invoice.disputed_at && can("invoices", "update") && (
+                    <DropdownMenuItem onClick={handleRemoveDispute}>
+                      <MessageCircleWarning className="h-4 w-4 mr-2" />{" "}
+                      {t("invoices.remove_dispute")}
+                    </DropdownMenuItem>
+                  )}
+                  {canUndoRefund && (
+                    <DropdownMenuItem onClick={handleUndoRefund}>
+                      <Undo2 className="h-4 w-4 mr-2" /> {t("invoices.undo_refund")}
+                    </DropdownMenuItem>
+                  )}
+                  {invoice.status === "sent" && can("invoices", "void") && (
                     <DropdownMenuItem
                       onClick={() =>
                         setConfirmAction({
-                          type: "unpublish",
-                          title: t("invoices.unpublish"),
-                          description: t("invoices.confirm_unpublish"),
+                          type: "void",
+                          title: words("void_invoice"),
+                          description: words("confirm_void"),
                         })
                       }
                     >
-                      <Globe className="h-4 w-4 mr-2" /> {t("invoices.unpublish")}
+                      <Ban className="h-4 w-4 mr-2" /> {t("invoices.void")}
                     </DropdownMenuItem>
                   )}
-                  <DropdownMenuItem onClick={copyShareLink}>
-                    <Share2 className="h-4 w-4 mr-2" /> {t("invoices.copy_link")}
-                  </DropdownMenuItem>
-                </>
-              )}
-              {can("invoices", "delete") && (
-                <>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem
-                    className="text-destructive focus:text-destructive"
-                    onClick={() =>
-                      setConfirmAction({
-                        type: "delete",
-                        title: t("invoices.delete_invoice"),
-                        description: t("invoices.confirm_delete_invoice"),
-                      })
-                    }
-                  >
-                    <Trash2 className="h-4 w-4 mr-2" /> {t("common.delete")}
-                  </DropdownMenuItem>
-                </>
-              )}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-      </div>
-
-      {/* Tags (editable on any status, read-only without update rights) */}
-      {(can("invoices", "update") || tags.length > 0) && (
-        <div className="flex items-start gap-2 rounded-lg border bg-muted/30 px-3 py-2">
-          <span className="mt-2 shrink-0 text-xs font-medium uppercase tracking-wider text-muted-foreground">
-            {t("tags.title")}
-          </span>
-          {can("invoices", "update") ? (
-            <TagInput
-              value={tags}
-              onChange={handleTagsChange}
-              suggestions={tagSuggestions}
-              placeholder={t("tags.placeholder")}
-              ariaLabel={t("tags.title")}
-              className="bg-transparent"
-            />
-          ) : (
-            <div className="flex min-h-9 flex-wrap items-center gap-1.5">
-              {tags.map((tag) => (
-                <Badge key={tag.toLowerCase()} variant="secondary">
-                  {tag}
-                </Badge>
-              ))}
+                  {[
+                    "sent",
+                    "partially_paid",
+                    "paid",
+                    "overdue",
+                    "complete",
+                    "written_off",
+                  ].includes(invoice.status) &&
+                    !invoice.is_published &&
+                    can("invoices", "publish") && (
+                      <DropdownMenuItem onClick={handlePublish}>
+                        <Globe className="h-4 w-4 mr-2" /> {t("invoices.publish")}
+                      </DropdownMenuItem>
+                    )}
+                  {!!invoice.is_published && (
+                    <>
+                      {can("invoices", "publish") && (
+                        <DropdownMenuItem
+                          onClick={() =>
+                            setConfirmAction({
+                              type: "unpublish",
+                              title: t("invoices.unpublish"),
+                              description: words("confirm_unpublish"),
+                            })
+                          }
+                        >
+                          <Globe className="h-4 w-4 mr-2" /> {t("invoices.unpublish")}
+                        </DropdownMenuItem>
+                      )}
+                      <DropdownMenuItem onClick={copyShareLink}>
+                        <Share2 className="h-4 w-4 mr-2" /> {t("invoices.copy_link")}
+                      </DropdownMenuItem>
+                    </>
+                  )}
+                  {can("invoices", "delete") && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem
+                        className="text-destructive focus:text-destructive"
+                        onClick={() =>
+                          setConfirmAction({
+                            type: "delete",
+                            title: words("delete_invoice"),
+                            description: words("confirm_delete_invoice"),
+                          })
+                        }
+                      >
+                        <Trash2 className="h-4 w-4 mr-2" /> {t("common.delete")}
+                      </DropdownMenuItem>
+                    </>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
             </div>
           )}
         </div>
+
+        {/* Tags (editable on any status, read-only without update rights) */}
+        <RecordTags
+          value={tags}
+          onChange={can("invoices", "update") ? handleTagsChange : undefined}
+          suggestions={tagSuggestions}
+        />
+      </div>
+
+      {inTrash && (
+        <Notice
+          icon={<Trash2 className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />}
+          className="border-border bg-muted"
+          action={
+            mayDo("invoices", "delete")
+              ? { label: t("invoices.restore"), onClick: handleRestore }
+              : undefined
+          }
+        >
+          {t("invoices.in_trash_since", {
+            date: formatDate(toLocalIsoDate(new Date(serverTime(invoice.deleted_at)))),
+          })}
+        </Notice>
       )}
 
+      {invoice.merged_into && (
+        <Notice
+          icon={<Layers className="mt-0.5 h-4 w-4 shrink-0 text-info" />}
+          className="border-info/25 bg-info-soft"
+        >
+          {t("invoices.merged_into")}:{" "}
+          <button
+            type="button"
+            className="font-medium text-primary hover:underline"
+            onClick={() => navigate(`/invoices/${invoice.merged_into.id}`)}
+          >
+            {numberLabel(invoice.merged_into.invoice_number)}
+          </button>
+        </Notice>
+      )}
+
+      <InvoiceNotices
+        invoice={invoice}
+        onUndoWriteOff={
+          invoice.status !== "complete" && can("invoices", "void") ? handleUndoWriteOff : undefined
+        }
+        onRemoveDispute={can("invoices", "update") ? handleRemoveDispute : undefined}
+        onUndoRefund={canUndoRefund ? handleUndoRefund : undefined}
+      />
+
       {/* Public share link panel */}
-      {!!invoice.is_published && invoice.share_token && (
-        <div className="flex items-center gap-3 rounded-lg border border-emerald-200/60 dark:border-emerald-900/30 bg-emerald-50/40 dark:bg-emerald-950/20 px-3 py-2 text-sm">
-          <Globe className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" />
-          <span className="text-emerald-800 dark:text-emerald-300 text-[11px] font-semibold uppercase tracking-wider shrink-0">
+      {!!invoice.is_published && invoice.share_token && !inTrash && (
+        <div className="flex items-center gap-3 rounded-lg border border-success/25 bg-success-soft/50 px-3 py-2 text-sm">
+          <Globe className="h-3.5 w-3.5 text-success shrink-0" />
+          <span className="text-success text-[11px] font-semibold shrink-0">
             {t("invoices.share_link")}
           </span>
           <code className="flex-1 truncate text-xs font-mono text-muted-foreground select-all">
@@ -532,37 +811,43 @@ export default function InvoiceView({ onBack }: Props) {
 
       {/* Credit Note Banner */}
       {invoice.type === "credit_note" && (
-        <div className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 dark:border-amber-900 dark:bg-amber-950/30 px-4 py-3 text-sm">
-          <ReceiptText className="h-4 w-4 text-amber-600" />
-          <span>
-            Credit Note for Invoice{" "}
-            {invoice.reference_invoice_id ? (
-              <button
-                className="font-medium text-primary hover:underline"
-                onClick={() => navigate(`/invoices/${invoice.reference_invoice_id}`)}
-              >
-                {invoice.notes?.match(/invoice (.+)/i)?.[1] || invoice.reference_invoice_id}
-              </button>
+        <div className="flex items-center gap-2 rounded-lg border border-warning/25 bg-warning-soft px-4 py-3 text-sm">
+          <ReceiptText className="h-4 w-4 shrink-0 text-warning" />
+          <div>
+            {invoice.reference_invoice_number ? (
+              <>
+                {t("invoices.credit_note_for")}{" "}
+                <button
+                  className="font-medium text-primary hover:underline"
+                  onClick={() => navigate(`/invoices/${invoice.reference_invoice_id}`)}
+                >
+                  {invoice.reference_invoice_number}
+                </button>
+              </>
             ) : (
-              "N/A"
+              t("invoices.credit_note_without_invoice")
             )}
-          </span>
+            <CardFeeRefund refund={invoice.card_fee_refund} currency={invoice.currency} />
+          </div>
         </div>
       )}
 
       {/* Consolidated invoice banner */}
       {invoice.consolidation && invoice.consolidation.sources.length > 0 && (
-        <div className="flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 dark:border-blue-900/40 dark:bg-blue-950/30 px-4 py-3 text-sm">
-          <Layers className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+        <div className="flex items-center gap-2 rounded-lg border border-info/25 bg-info-soft px-4 py-3 text-sm">
+          <Layers className="h-4 w-4 text-info shrink-0" />
           <span className="text-muted-foreground">{t("invoices.consolidated_from")}:</span>
-          <span className="flex flex-wrap gap-1.5">
+          <span className="flex flex-wrap gap-x-3 gap-y-1">
             {invoice.consolidation.sources.map((s: any) => (
               <button
                 key={s.id}
                 className="font-medium text-primary hover:underline"
                 onClick={() => navigate(`/invoices/${s.id}`)}
               >
-                {s.invoice_number}
+                {isDraftNumber(s.invoice_number)
+                  ? t("invoices.draft_of", { date: formatDate(s.issue_date) })
+                  : s.invoice_number}{" "}
+                ({formatCurrency(s.total, invoice.currency)})
               </button>
             ))}
           </span>
@@ -573,7 +858,7 @@ export default function InvoiceView({ onBack }: Props) {
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         <Card>
           <CardHeader>
-            <CardTitle className="text-sm">{t("invoices.invoice_details")}</CardTitle>
+            <CardTitle className="text-sm">{words("invoice_details")}</CardTitle>
           </CardHeader>
           <CardContent className="space-y-2.5 text-sm">
             <div className="flex justify-between">
@@ -603,14 +888,48 @@ export default function InvoiceView({ onBack }: Props) {
                 </span>
               </div>
             )}
+            <CustomFieldRows
+              fields={customFields}
+              place="document"
+              values={invoice.custom_fields}
+              labels={invoice.custom_field_labels}
+            />
             <div className="flex justify-between">
               <span className="text-muted-foreground">{t("invoices.currency")}</span>
               <span>{invoice.currency}</span>
             </div>
+            {invoice.currency.toUpperCase() !== baseCurrency.toUpperCase() && (
+              <div className="flex justify-between gap-4">
+                <span className="text-muted-foreground">{t("invoices.exchange_rate")}</span>
+                <span className="flex flex-wrap justify-end gap-x-3">
+                  <span
+                    className={cn("tabular-nums", invoice.exchange_rate === 1 && "text-warning")}
+                  >
+                    1 {invoice.currency} ={" "}
+                    {formatNumber(invoice.exchange_rate, { maximumFractionDigits: 6 })}{" "}
+                    {baseCurrency}
+                  </span>
+                  {canChangeRate && (
+                    <button
+                      type="button"
+                      className="font-medium text-primary hover:underline"
+                      onClick={() => setRateOpen(true)}
+                    >
+                      {t("invoices.change_rate")}
+                    </button>
+                  )}
+                </span>
+              </div>
+            )}
             {invoice.payment_terms && (
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-4">
                 <span className="text-muted-foreground">{t("invoices.payment_terms")}</span>
-                <span>{paymentTermsLabel(invoice.payment_terms, t)}</span>
+                <div className="text-right">
+                  <DocumentText
+                    text={paymentTermsLabel(invoice.payment_terms, t)}
+                    markdown={!!invoice.markdown}
+                  />
+                </div>
               </div>
             )}
           </CardContent>
@@ -621,10 +940,12 @@ export default function InvoiceView({ onBack }: Props) {
             <CardTitle className="text-sm">{t("invoices.customer")}</CardTitle>
           </CardHeader>
           <CardContent className="text-sm">
-            <p className="font-medium">{invoice.customer?.name}</p>
-            {invoice.customer?.email && (
-              <p className="text-muted-foreground mt-0.5">{invoice.customer.email}</p>
-            )}
+            <p className="font-medium wrap-anywhere">{invoice.customer?.name}</p>
+            {invoice.recipients?.map((address: string) => (
+              <p key={address} className="text-muted-foreground mt-0.5 break-all">
+                {address}
+              </p>
+            ))}
           </CardContent>
         </Card>
       </div>
@@ -632,37 +953,16 @@ export default function InvoiceView({ onBack }: Props) {
       {/* Line Items */}
       <Card>
         <CardHeader>
-          <CardTitle className="text-sm">{t("invoices.line_items")}</CardTitle>
+          <CardTitle className="text-sm">{words("line_items")}</CardTitle>
         </CardHeader>
         <CardContent>
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{t("invoices.description")}</TableHead>
-                <TableHead className="text-right">{t("invoices.qty")}</TableHead>
-                <TableHead>{t("invoices.unit")}</TableHead>
-                <TableHead className="text-right">{t("invoices.unit_price")}</TableHead>
-                <TableHead className="text-right">{t("invoices.tax")}</TableHead>
-                <TableHead className="text-right">{t("common.total")}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {invoice.items?.map((item: any) => (
-                <TableRow key={item.id}>
-                  <TableCell>{item.description}</TableCell>
-                  <TableCell className="text-right tabular-nums">{item.quantity}</TableCell>
-                  <TableCell className="text-muted-foreground capitalize">{item.unit}</TableCell>
-                  <TableCell className="text-right tabular-nums">
-                    {formatCurrency(item.unit_price, invoice.currency)}
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums">{item.tax_rate}%</TableCell>
-                  <TableCell className="text-right tabular-nums font-medium">
-                    {formatCurrency(item.line_total, invoice.currency)}
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+          <LinesTable
+            fields={customFields}
+            lines={invoice.items ?? []}
+            currency={invoice.currency}
+            pricesIncludeTax={!!invoice.prices_include_tax}
+            markdown={!!invoice.markdown}
+          />
         </CardContent>
       </Card>
 
@@ -677,22 +977,43 @@ export default function InvoiceView({ onBack }: Props) {
               </span>
             </div>
             {invoice.discount_amount !== 0 && (
-              <div className="flex justify-between text-sm text-muted-foreground">
-                <span>{t("invoices.discount")}</span>
-                <span className="tabular-nums">
-                  {invoice.discount_amount < 0 ? "+" : "-"}
-                  {formatCurrency(Math.abs(invoice.discount_amount), invoice.currency)}
-                </span>
-              </div>
+              <>
+                <div className="flex justify-between text-sm text-muted-foreground">
+                  <span>{t("invoices.discount")}</span>
+                  <span className="tabular-nums">
+                    {invoice.discount_amount < 0 ? "+" : "-"}
+                    {formatCurrency(Math.abs(invoice.discount_amount), invoice.currency)}
+                  </span>
+                </div>
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">
+                    {t("invoices.subtotal_after_discount")}
+                  </span>
+                  <span className="tabular-nums">
+                    {formatCurrency(invoice.subtotal - invoice.discount_amount, invoice.currency)}
+                  </span>
+                </div>
+              </>
             )}
-            {invoice.tax_total !== 0 && (
-              <div className="flex justify-between text-sm">
-                <span className="text-muted-foreground">{t("invoices.tax")}</span>
-                <span className="tabular-nums">
-                  {formatCurrency(invoice.tax_total, invoice.currency)}
-                </span>
-              </div>
-            )}
+            {invoice.tax_summary?.length > 0
+              ? invoice.tax_summary.map((row: TaxSummaryRow) => (
+                  <div key={`${row.tax_id}-${row.rate}`} className="flex justify-between text-sm">
+                    <span className="text-muted-foreground">
+                      {taxSummaryLabel(row, t("invoices.tax"))}
+                    </span>
+                    <span className="tabular-nums">
+                      {formatCurrency(row.amount, invoice.currency)}
+                    </span>
+                  </div>
+                ))
+              : invoice.tax_total !== 0 && (
+                  <div className="flex justify-between text-sm">
+                    <span className="text-muted-foreground">{t("invoices.tax")}</span>
+                    <span className="tabular-nums">
+                      {formatCurrency(invoice.tax_total, invoice.currency)}
+                    </span>
+                  </div>
+                )}
             <Separator />
             <div className="flex justify-between font-semibold text-lg">
               <span>{t("common.total")}</span>
@@ -700,9 +1021,47 @@ export default function InvoiceView({ onBack }: Props) {
                 {formatCurrency(invoice.total, invoice.currency)}
               </span>
             </div>
+            {showBalance && (
+              <div className="flex justify-between text-sm">
+                <span className="text-muted-foreground">{t("invoices.balance_due")}</span>
+                <span className="tabular-nums">
+                  {formatCurrency(invoice.open_amount, invoice.currency)}
+                </span>
+              </div>
+            )}
+            {offer && (
+              <div className="text-sm">
+                <p className="text-muted-foreground">{t("invoices.cash_discount")}</p>
+                <p className="tabular-nums">
+                  {t("invoices.discount_offer", {
+                    reduced: formatCurrency(offer.reduced_amount, invoice.currency),
+                    full: formatCurrency(offer.full_amount, invoice.currency),
+                    date: formatDate(offer.until),
+                  })}
+                </p>
+                {showBalance && offer.running && offer.to_pay < invoice.open_amount && (
+                  <p className="tabular-nums">
+                    {t("record_payment.balance_due", {
+                      amount: t("public.early_payment", {
+                        reduced: formatCurrency(offer.to_pay, invoice.currency),
+                        date: formatDate(offer.until),
+                        full: formatCurrency(invoice.open_amount, invoice.currency),
+                      }),
+                    })}
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         </CardContent>
       </Card>
+
+      <InvoiceFilesCard
+        key={id}
+        invoiceId={id!}
+        canEdit={can("invoices", "update")}
+        titleClassName="text-sm"
+      />
 
       {/* Payment History */}
       <PaymentHistory
@@ -710,8 +1069,26 @@ export default function InvoiceView({ onBack }: Props) {
         payments={payments}
         total={invoice.total}
         amountPaid={invoice.amount_paid || 0}
+        openAmount={invoice.open_amount}
         currency={invoice.currency}
-        onPaymentDeleted={fetchInvoice}
+        recipients={invoice.recipients}
+        readOnly={inTrash}
+        onChanged={fetchInvoice}
+      />
+
+      <SentRemindersCard about="invoice" id={id!} />
+
+      <InvoiceMessagesCard
+        key={`messages-${id}`}
+        invoiceId={id!}
+        canWrite={can("invoices", "update")}
+      />
+
+      <RefundDialog
+        open={refundOpen}
+        onOpenChange={setRefundOpen}
+        creditNote={invoice}
+        onSuccess={fetchInvoice}
       />
 
       {/* Record Payment Dialog */}
@@ -719,11 +1096,9 @@ export default function InvoiceView({ onBack }: Props) {
         open={paymentDialogOpen}
         onOpenChange={setPaymentDialogOpen}
         invoiceId={id!}
-        balanceDue={Math.max(
-          0,
-          invoice.total - (invoice.amount_paid || 0) - (invoice.cash_discount_applied || 0),
-        )}
+        balanceDue={invoice.open_amount}
         currency={invoice.currency}
+        offer={invoice.discount_offer}
         cashDiscount={
           invoice.cash_discount_days > 0
             ? {
@@ -734,6 +1109,7 @@ export default function InvoiceView({ onBack }: Props) {
               }
             : null
         }
+        recipients={invoice.recipients}
         onSuccess={fetchInvoice}
       />
 
@@ -757,11 +1133,11 @@ export default function InvoiceView({ onBack }: Props) {
                   <div className="flex items-center gap-3">
                     <FileText className="h-4 w-4 text-muted-foreground" />
                     <span className="font-medium text-sm">{cn.invoice_number}</span>
-                    <Badge variant="secondary" className={STATUS_COLORS[cn.status]}>
-                      {t(`invoices.status_${cn.status}`)}
-                    </Badge>
+                    <StatusBadge status={cn.status}>
+                      {t(`invoices.on_credit_note.status_${cn.status}`)}
+                    </StatusBadge>
                   </div>
-                  <span className="text-sm font-medium tabular-nums text-red-600">
+                  <span className="text-sm font-medium tabular-nums text-destructive">
                     {formatCurrency(cn.total, cn.currency)}
                   </span>
                 </div>
@@ -777,7 +1153,9 @@ export default function InvoiceView({ onBack }: Props) {
             <CardTitle className="text-sm">{t("invoices.notes")}</CardTitle>
           </CardHeader>
           <CardContent>
-            <p className="text-sm text-muted-foreground">{invoice.notes}</p>
+            <div className="text-sm whitespace-pre-line text-muted-foreground">
+              <DocumentText text={invoice.notes} markdown={!!invoice.markdown} />
+            </div>
           </CardContent>
         </Card>
       )}
@@ -793,10 +1171,15 @@ export default function InvoiceView({ onBack }: Props) {
         confirmLabel={
           {
             delete: t("common.delete"),
-            void: t("invoices.void"),
+            void: words("void_invoice"),
             unpublish: t("invoices.unpublish"),
+            "undo-write-off": t("write_off.undo"),
+            "undo-refund": t("refund.undo"),
+            "remove-dispute": t("dispute.remove"),
           }[confirmAction?.type ?? ""] ?? t("common.confirm")
         }
+        // "Cancel" is the word for voiding in French.
+        cancelLabel={confirmAction?.type === "void" ? t("common.back") : undefined}
         variant={
           confirmAction?.type === "delete" ||
           confirmAction?.type === "void" ||
@@ -806,7 +1189,16 @@ export default function InvoiceView({ onBack }: Props) {
         }
         onConfirm={executeAction}
         loading={actionLoading}
-      />
+      >
+        {/* With nothing open no payment is recorded, so there is none to confirm. */}
+        {confirmAction?.type === "mark-paid" && invoice.open_amount > 0 && confirmation.offered && (
+          <ConfirmationCheckbox
+            recipients={invoice.recipients}
+            checked={confirmation.checked}
+            onChange={confirmation.setChecked}
+          />
+        )}
+      </ConfirmDialog>
 
       {/* Preview Dialog (US5) */}
       <Dialog open={previewOpen} onOpenChange={setPreviewOpen}>
@@ -816,11 +1208,10 @@ export default function InvoiceView({ onBack }: Props) {
               <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
             </div>
           ) : (
-            <iframe
-              sandbox="allow-same-origin"
-              srcDoc={previewHtml.replace("</head>", "<style>body{padding:40px}</style></head>")}
+            <DocumentFrame
+              html={previewHtml.replace("</head>", "<style>body{padding:40px}</style></head>")}
               className="w-full h-full border-0 rounded"
-              title="Invoice Preview"
+              title={t("invoices.preview")}
             />
           )}
         </DialogContent>
@@ -834,8 +1225,47 @@ export default function InvoiceView({ onBack }: Props) {
         open={sendDialogOpen}
         onOpenChange={setSendDialogOpen}
         invoiceId={id!}
-        customerEmail={invoice.customer?.email || null}
+        customerEmail={invoice.recipients?.[0] ?? null}
         invoiceNumber={invoice.invoice_number}
+        onSuccess={fetchInvoice}
+      />
+
+      {invoice.type !== "credit_note" && (
+        <CreditNoteDialog
+          open={creditNoteOpen}
+          onOpenChange={setCreditNoteOpen}
+          invoice={invoice}
+          existing={creditNotes}
+          onCreated={handleCreditNoteCreated}
+        />
+      )}
+
+      <WriteOffDialog
+        open={writeOffOpen}
+        onOpenChange={setWriteOffOpen}
+        invoice={invoice}
+        onSuccess={fetchInvoice}
+      />
+      <ExchangeRateDialog
+        open={rateOpen}
+        onOpenChange={setRateOpen}
+        title={t("invoices.exchange_rate")}
+        description={t("invoices.change_rate_hint", { number: invoice.invoice_number })}
+        currency={invoice.currency}
+        baseCurrency={baseCurrency}
+        rate={invoice.exchange_rate}
+        amount={invoice.total}
+        onSave={async (rate) => {
+          await api.setInvoiceRate(id!, rate);
+          toast.success(t("invoices.toast_rate_changed", { number: invoice.invoice_number }));
+          fetchInvoice();
+        }}
+      />
+
+      <DisputeDialog
+        open={disputeOpen}
+        onOpenChange={setDisputeOpen}
+        invoice={invoice}
         onSuccess={fetchInvoice}
       />
 
@@ -844,12 +1274,15 @@ export default function InvoiceView({ onBack }: Props) {
         open={consolidateOpen}
         onOpenChange={setConsolidateOpen}
         defaultCustomerId={invoice.customer?.id ?? null}
+        currentInvoiceId={invoice.id}
         onConsolidated={handleConsolidated}
       />
 
       {/* Hidden iframe for printing */}
       <iframe
         ref={printIframeRef}
+        // The written document runs no scripts; Print still works.
+        sandbox="allow-same-origin allow-modals"
         style={{
           position: "fixed",
           left: "-9999px",
@@ -858,7 +1291,7 @@ export default function InvoiceView({ onBack }: Props) {
           height: "297mm",
           border: "none",
         }}
-        title="Print"
+        title={t("invoices.print")}
       />
     </div>
   );

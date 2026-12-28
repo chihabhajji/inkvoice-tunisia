@@ -5,11 +5,17 @@ import { runMigrations } from "../database/migrations";
 import { seed } from "../database/seed";
 import { BUILTIN_TEMPLATES, readTemplateFile } from "../services/builtin-templates";
 import { createCustomer } from "../services/customer.service";
-import { createInvoice, markSent } from "../services/invoice.service";
+import {
+  createCreditNote,
+  createInvoice,
+  markSent,
+  voidInvoice,
+} from "../services/invoice.service";
 import { recordPayment } from "../services/payment.service";
 import { buildInvoiceContext, buildQuoteContext } from "../services/pdf.service";
 import { createQuote } from "../services/quote.service";
 import { updateSettings } from "../services/settings.service";
+import { writeOffInvoice } from "../services/write-off.service";
 import { resetEnvCache } from "../utils/env";
 
 const TEST_DB = "./data/test-epc-context.db";
@@ -98,11 +104,49 @@ describe("epc_qr template context", () => {
     expect(buildInvoiceContext(invoice.id)?.epc_qr).toBeNull();
   });
 
+  test("is absent on a voided invoice", () => {
+    const invoice = newInvoice();
+    expect(voidInvoice(invoice.id)?.status).toBe("voided");
+    expect(buildInvoiceContext(invoice.id)?.epc_qr).toBeNull();
+  });
+
   test("encodes the outstanding balance, not the invoice total", () => {
     const invoice = newInvoice();
     recordPayment(invoice.id, { amount: 200, payment_date: "2026-03-05" });
     const payload = buildInvoiceContext(invoice.id)?.epc_qr?.payload;
     expect(payload).toContain("EUR300.00");
+  });
+
+  test("takes off a credit note, as the printed open amount does", () => {
+    const invoice = newInvoice({
+      items: [
+        { description: "Beratung", quantity: 1, unit_price: 500 },
+        { description: "Reise", quantity: 1, unit_price: 80 },
+      ],
+    });
+    const before = buildInvoiceContext(invoice.id);
+    const credit = createCreditNote(invoice.id, {
+      items: [{ item_id: invoice.items[1].id, quantity: 1 }],
+    });
+    if (!credit.success) throw new Error(credit.error);
+    // A draft takes nothing off yet.
+    expect(buildInvoiceContext(invoice.id)?.epc_qr?.payload).toContain("EUR580.00");
+    markSent(credit.data.id);
+
+    const after = buildInvoiceContext(invoice.id);
+    expect(after?.epc_qr?.payload).toContain("EUR500.00");
+    expect(after?.formatted_total).toBe(before!.formatted_total);
+    expect(after?.formatted_open_amount).toBe("€500.00");
+    // Older templates have no row for the credit note, so theirs stays.
+    expect(after?.formatted_balance_due).toBe(before!.formatted_balance_due);
+    // The credit note itself is nothing to pay.
+    expect(buildInvoiceContext(credit.data.id)?.epc_qr).toBeNull();
+  });
+
+  test("still asks for a bad debt that was written off", () => {
+    const invoice = newInvoice();
+    writeOffInvoice(invoice.id, { kind: "bad_debt" }, { name: "Test" });
+    expect(buildInvoiceContext(invoice.id)?.epc_qr?.payload).toContain("EUR500.00");
   });
 
   test("preserves the issued holder while new invoices use the updated holder", () => {

@@ -2,7 +2,8 @@ import type { Context, Next } from "hono";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { apiTokenScopeMiddleware } from "./middleware/api-token-scope";
-import { authMiddleware } from "./middleware/auth";
+import { authMiddleware, managesWorkspace, readOnlyRoleGuard } from "./middleware/auth";
+import { defaultBodyLimit } from "./middleware/body-limits";
 import { errorHandler } from "./middleware/error-handler";
 import { metricsMiddleware, metricsRoute } from "./middleware/metrics";
 import { requestContextMiddleware } from "./middleware/request-context";
@@ -15,6 +16,7 @@ import { activity } from "./routes/activity";
 import { apiTokens } from "./routes/api-tokens";
 import { auth } from "./routes/auth";
 import { bankAccounts, banks, contacts } from "./routes/banking";
+import { customFields } from "./routes/custom-fields";
 import { customers } from "./routes/customers";
 import { dashboard } from "./routes/dashboard";
 import { deviceSessions } from "./routes/device-sessions";
@@ -24,12 +26,15 @@ import { exportRoutes } from "./routes/export";
 import { feedback } from "./routes/feedback";
 import { healthRoute } from "./routes/health";
 import { invoices } from "./routes/invoices";
+import { createMcpRoutes } from "./routes/mcp";
 import { oidcRoutes } from "./routes/oidc";
 import { outgoingWebhooks } from "./routes/outgoing-webhooks";
 import { products } from "./routes/products";
 import { publicRoutes } from "./routes/public";
 import { quotes } from "./routes/quotes";
 import { recurring } from "./routes/recurring";
+import { recurringExpenses } from "./routes/recurring-expenses";
+import { releaseNotes } from "./routes/release-notes";
 import { reminders } from "./routes/reminders";
 import { reports } from "./routes/reports";
 import { searchRoutes } from "./routes/search";
@@ -37,15 +42,22 @@ import { settings } from "./routes/settings";
 import { tags } from "./routes/tags";
 import { tax } from "./routes/tax";
 import { templates } from "./routes/templates";
+import { twoFactor } from "./routes/two-factor";
 import { users } from "./routes/users";
 import { webhooks } from "./routes/webhooks";
+import { workspaceDefaults } from "./routes/workspace-defaults";
 import { getEnv } from "./utils/env";
 
 export interface CreateAppOptions {
   /** Middleware to run before all other middleware (e.g. tenant resolution) */
   // biome-ignore lint/suspicious/noConfusingVoidType: mirrors Hono's MiddlewareHandler return type
   preMiddleware?: Array<(c: Context, next: Next) => Promise<void | Response>>;
-  /** Additional route registrations to run after core routes are set up */
+  /**
+   * Additional route registrations to run after the public core routes are
+   * set up. They are mounted BEFORE authMiddleware, so a route added here is
+   * public unless it applies its own auth (an overlay's signup, OAuth and
+   * billing webhooks rely on that).
+   */
   registerRoutes?: (app: Hono) => void;
 }
 
@@ -99,19 +111,9 @@ export function createApp(options?: CreateAppOptions): Hono {
     return c.text("404 Not Found", 404);
   });
 
-  // Request body size limit (10MB). An expense receipt upload may carry a
-  // full 10 MB file, so it gets 1 MB of headroom for the multipart framing;
-  // the route itself enforces the 10 MB file limit.
-  app.use("*", async (c: Context, next: Next) => {
-    const contentLength = parseInt(c.req.header("content-length") || "0", 10);
-    const limit = /^\/api\/v1\/expenses\/[^/]+\/receipt$/.test(c.req.path)
-      ? 11 * 1024 * 1024
-      : 10 * 1024 * 1024;
-    if (contentLength > limit) {
-      return c.json({ success: false, error: "Request too large" }, 413);
-    }
-    await next();
-  });
+  // Request body size limit (10MB). The routes that take larger uploads have
+  // a limit of their own behind the sign-in, see middleware/body-limits.ts.
+  app.use("*", defaultBodyLimit);
 
   // Health check (deep — checks DB connectivity, scheduler heartbeat, etc.)
   app.get("/health", healthRoute);
@@ -122,6 +124,7 @@ export function createApp(options?: CreateAppOptions): Hono {
   // Public routes (no auth required)
   app.route("/api/v1/auth", auth);
   app.route("/api/v1/auth/device-sessions", deviceSessions);
+  app.route("/api/v1/auth/two-factor", twoFactor);
   app.route("/api/v1/auth/oidc", oidcRoutes);
   app.route("/api/v1/public", publicRoutes);
   app.route("/api/v1/webhooks", webhooks);
@@ -135,22 +138,32 @@ export function createApp(options?: CreateAppOptions): Hono {
   app.use("/api/v1/*", authMiddleware);
   // Enforce per-token scopes (no-op for session auth).
   app.use("/api/v1/*", apiTokenScopeMiddleware);
+  // A read-only role (the outside accountant) changes nothing anywhere.
+  app.use("/api/v1/*", readOnlyRoleGuard);
 
-  // Admin-only routes
-  const adminOnly = async (c: Context, next: Next) => {
+  // Owners only (is_admin): backups, restore and wipe.
+  const ownerOnly = async (c: Context, next: Next) => {
     const user = c.get("user");
     if (!user?.is_admin) return c.json({ success: false, error: "Forbidden" }, 403);
     await next();
   };
-  app.use("/api/v1/users/*", adminOnly);
-  app.use("/api/v1/users", adminOnly);
-  app.use("/api/v1/settings/*", adminOnly);
-  app.use("/api/v1/settings", adminOnly);
-  app.use("/api/v1/export/*", adminOnly);
-  app.use("/api/v1/export", adminOnly);
+  // Owners and the Admin role: Settings and Users. Owners' own accounts stay
+  // with owners (routes/users.ts).
+  const workspaceAdminOnly = async (c: Context, next: Next) => {
+    if (!managesWorkspace(c.get("user"))) {
+      return c.json({ success: false, error: "Forbidden" }, 403);
+    }
+    await next();
+  };
+  app.use("/api/v1/users/*", workspaceAdminOnly);
+  app.use("/api/v1/users", workspaceAdminOnly);
+  app.use("/api/v1/settings/*", workspaceAdminOnly);
+  app.use("/api/v1/settings", workspaceAdminOnly);
+  app.use("/api/v1/export/*", ownerOnly);
+  app.use("/api/v1/export", ownerOnly);
   // Webhooks decide where invoice events go, and a Slack URL is a credential.
-  app.use("/api/v1/outgoing-webhooks/*", adminOnly);
-  app.use("/api/v1/outgoing-webhooks", adminOnly);
+  app.use("/api/v1/outgoing-webhooks/*", workspaceAdminOnly);
+  app.use("/api/v1/outgoing-webhooks", workspaceAdminOnly);
 
   app.route("/api/v1/banks", banks);
   app.route("/api/v1/bank-accounts", bankAccounts);
@@ -158,15 +171,18 @@ export function createApp(options?: CreateAppOptions): Hono {
   app.route("/api/v1/invoices", invoices);
   app.route("/api/v1/quotes", quotes);
   app.route("/api/v1/customers", customers);
+  app.route("/api/v1/custom-fields", customFields);
   app.route("/api/v1/products", products);
   app.route("/api/v1/expenses", expenses);
   app.route("/api/v1/exchange-rate", exchangeRate);
   app.route("/api/v1/tax-definitions", tax);
   app.route("/api/v1/settings", settings);
+  app.route("/api/v1/workspace-defaults", workspaceDefaults);
   app.route("/api/v1/users", users);
   app.route("/api/v1/templates", templates);
   app.route("/api/v1/dashboard", dashboard);
   app.route("/api/v1/recurring-invoices", recurring);
+  app.route("/api/v1/recurring-expenses", recurringExpenses);
   app.route("/api/v1/reports", reports);
   app.route("/api/v1/search", searchRoutes);
   app.route("/api/v1/reminder-rules", reminders);
@@ -176,6 +192,12 @@ export function createApp(options?: CreateAppOptions): Hono {
   app.route("/api/v1/outgoing-webhooks", outgoingWebhooks);
   app.route("/api/v1/api-tokens", apiTokens);
   app.route("/api/v1/tags", tags);
+  app.route("/api/v1/release-notes", releaseNotes);
+  // MCP server for AI assistants; its tools call the routes above through the app.
+  app.route(
+    "/api/v1/mcp",
+    createMcpRoutes((req, env) => app.fetch(req, env)),
+  );
 
   // Official plugins. Mounted after core auth (registered above), each behind
   // its per-install enablement gate; the management API lists the catalog and

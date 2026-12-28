@@ -1,8 +1,31 @@
 import crypto from "node:crypto";
 import { getDb } from "../database/connection";
 import type { PaginatedResponse } from "../types/common";
+import type { CustomFieldValues, FieldValue } from "../types/custom-field";
 import type { Customer } from "../types/customer";
-import { getTagsForItem, getTagsForItems, removeItemTags, setItemTags } from "./tag.service";
+import { round2 } from "../utils/currency";
+import { todayIso } from "../utils/date";
+import { parseAddressList, statementRecipients } from "../utils/email-address";
+import {
+  customerInvoiceStart,
+  dropSharedInvoiceStarts,
+  numberSequence,
+  renamedInvoiceStart,
+} from "../utils/invoice-number";
+import { foundIn, nameKey, searchPattern } from "../utils/search-text";
+import { fieldMatches, replaceFields, withCustomFields } from "./custom-fields.service";
+import { freeCredit } from "./customer-account";
+import { MONEY_KEPT, OPEN_AMOUNT } from "./open-amount";
+import {
+  getTagsForItem,
+  getTagsForItems,
+  removeItemTags,
+  setItemTags,
+  tagFilter,
+} from "./tag.service";
+
+/** SQL for whether a document `i` is an invoice, not a credit note. */
+const IS_INVOICE = "(COALESCE(i.type, 'invoice') = 'invoice')";
 
 interface CustomerListParams {
   search?: string;
@@ -14,67 +37,68 @@ interface CustomerListParams {
   updated_since?: string;
 }
 
+/** The clause of the list and of its CSV file, over `customers c`. */
+function buildCustomerFilters(
+  params: Pick<CustomerListParams, "search" | "tags" | "updated_since">,
+): { where: string; queryParams: string[] } {
+  const conditions: string[] = [];
+  const queryParams: string[] = [];
+
+  const pattern = searchPattern(params.search);
+  if (pattern) {
+    const columns = ["c.name", "c.email", "c.extra_emails", "c.contact_person"];
+    conditions.push(`(${columns.map(foundIn).join(" OR ")} OR ${fieldMatches("c.custom_values")})`);
+    queryParams.push(...Array(columns.length + 1).fill(pattern));
+  }
+  if (params.updated_since) {
+    conditions.push("c.updated_at >= ?");
+    queryParams.push(params.updated_since);
+  }
+  const tagged = tagFilter("customer", "c.id", params.tags);
+  if (tagged) {
+    conditions.push(tagged.sql);
+    queryParams.push(...tagged.params);
+  }
+  return { where: conditions.length ? `WHERE ${conditions.join(" AND ")}` : "", queryParams };
+}
+
 export function listCustomers(
   params: CustomerListParams,
-): PaginatedResponse<Customer & { invoice_count: number; tags: string[] }> {
+): PaginatedResponse<
+  Customer &
+    CustomFieldValues & { invoice_count: number; credit_note_count: number; tags: string[] }
+> {
   const db = getDb();
   const { search, page, limit, tags, updated_since } = params;
   const offset = (page - 1) * limit;
 
-  // Bare column names so the same clause works in both the items query and the
-  // aliased count query below (both use alias c).
-  const conditions: string[] = [];
-  const queryParams: (string | number)[] = [];
-
-  if (search) {
-    conditions.push("(name LIKE ? OR email LIKE ?)");
-    queryParams.push(`%${search}%`, `%${search}%`);
-  }
-  if (updated_since) {
-    conditions.push("updated_at >= ?");
-    queryParams.push(updated_since);
-  }
-  if (tags) {
-    const names = tags
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (names.length > 0) {
-      conditions.push(
-        `EXISTS (
-           SELECT 1 FROM item_tags it
-           JOIN tags tg ON tg.id = it.tag_id
-           WHERE it.item_type = 'customer' AND it.item_id = c.id
-             AND LOWER(tg.name) IN (${names.map(() => "?").join(",")})
-         )`,
-      );
-      queryParams.push(...names.map((n) => n.toLowerCase()));
-    }
-  }
-  const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+  const { where, queryParams } = buildCustomerFilters({ search, tags, updated_since });
 
   const countRow = db
     .query(`SELECT COUNT(*) as count FROM customers c ${where}`)
     .get(...queryParams) as { count: number };
   const items = db
     .query(
-      `SELECT c.*, COALESCE(ic.cnt, 0) AS invoice_count
+      `SELECT c.*, COALESCE(ic.invoices, 0) AS invoice_count,
+            COALESCE(ic.credit_notes, 0) AS credit_note_count
      FROM customers c
-     LEFT JOIN (SELECT customer_id, COUNT(*) as cnt FROM invoices WHERE deleted_at IS NULL GROUP BY customer_id) ic ON ic.customer_id = c.id
+     LEFT JOIN (SELECT customer_id, SUM(${IS_INVOICE}) AS invoices, SUM(NOT ${IS_INVOICE}) AS credit_notes
+                FROM invoices i WHERE deleted_at IS NULL GROUP BY customer_id) ic ON ic.customer_id = c.id
      ${where} ORDER BY c.created_at DESC LIMIT ? OFFSET ?`,
     )
-    .all(...queryParams, limit, offset) as (Customer & { invoice_count: number })[];
+    .all(...queryParams, limit, offset) as (Customer & {
+    invoice_count: number;
+    credit_note_count: number;
+  })[];
 
   const tagsMap = getTagsForItems(
     items.map((i) => i.id),
     "customer",
   );
-  const taggedItems: (Customer & { invoice_count: number; tags: string[] })[] = items.map(
-    (item) => ({
-      ...item,
-      tags: tagsMap.get(item.id) ?? [],
-    }),
-  );
+  const taggedItems = items.map((item) => ({
+    ...withCustomFields(item),
+    tags: tagsMap.get(item.id) ?? [],
+  }));
 
   return {
     items: taggedItems,
@@ -85,99 +109,139 @@ export function listCustomers(
   };
 }
 
-export function listCustomersForExport(params: { search?: string; tags?: string }): Customer[] {
+/** How many customers there are, with no filter applied: the size of the whole list. */
+export function countCustomers(): { total: number } {
   const db = getDb();
-  const conditions: string[] = [];
-  const queryParams: (string | number)[] = [];
+  const all = db.query("SELECT COUNT(*) as count FROM customers").get() as { count: number };
+  return { total: all.count };
+}
 
-  if (params.search) {
-    conditions.push("(name LIKE ? OR email LIKE ?)");
-    queryParams.push(`%${params.search}%`, `%${params.search}%`);
-  }
-  if (params.tags) {
-    const names = params.tags
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (names.length > 0) {
-      conditions.push(
-        `EXISTS (
-           SELECT 1 FROM item_tags it
-           JOIN tags tg ON tg.id = it.tag_id
-           WHERE it.item_type = 'customer' AND it.item_id = c.id
-             AND LOWER(tg.name) IN (${names.map(() => "?").join(",")})
-         )`,
-      );
-      queryParams.push(...names.map((n) => n.toLowerCase()));
-    }
-  }
-  const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+export function listCustomersForExport(params: {
+  search?: string;
+  tags?: string;
+}): (Customer & CustomFieldValues)[] {
+  const db = getDb();
+  const { where, queryParams } = buildCustomerFilters(params);
 
-  return db
+  const rows = db
     .query(`SELECT * FROM customers c ${where} ORDER BY c.created_at DESC`)
     .all(...queryParams) as Customer[];
+  return rows.map(withCustomFields);
 }
 
 export function getCustomer(id: string):
-  | (Customer & {
-      invoice_count: number;
-      total_revenue: number;
-      last_invoice_date: string | null;
-      available_credit: number;
-      portal_token: string | null;
-      tags: string[];
-    })
+  | (Customer &
+      CustomFieldValues & {
+        invoice_count: number;
+        credit_note_count: number;
+        total_revenue: number;
+        last_invoice_date: string | null;
+        /** What is still open on the customer's invoices, in the base currency. */
+        outstanding: number;
+        /** What the customer has beyond what the invoices needed, in the base currency. */
+        available_credit: number;
+        portal_token: string | null;
+        /** Where statements go: the picked addresses, or the main one. */
+        statement_recipients: string[];
+        tags: string[];
+      })
   | null {
   const db = getDb();
   const customer = db.query("SELECT * FROM customers WHERE id = ?").get(id) as Customer | null;
   if (!customer) return null;
 
+  // Trashed invoices don't count. Revenue is the money that came in less
+  // what was paid back, in the base currency, as in the Revenue by customer report.
   const stats = db
     .query(`
-    SELECT COUNT(*) as invoice_count, COALESCE(SUM(total), 0) as total_revenue,
-           MAX(issue_date) as last_invoice_date
-    FROM invoices WHERE customer_id = ?
+    SELECT COALESCE(SUM(${IS_INVOICE}), 0) as invoice_count,
+           COALESCE(SUM(NOT ${IS_INVOICE}), 0) as credit_note_count,
+           COALESCE(SUM(${MONEY_KEPT} * COALESCE(exchange_rate, 1)), 0) as total_revenue,
+           MAX(IIF(${IS_INVOICE}, issue_date, NULL)) as last_invoice_date,
+           COALESCE(SUM(CASE WHEN status IN ('sent', 'partially_paid', 'overdue')
+                             THEN ${OPEN_AMOUNT} * COALESCE(exchange_rate, 1) END), 0) as outstanding
+    FROM invoices i WHERE customer_id = ? AND deleted_at IS NULL
   `)
-    .get(id) as { invoice_count: number; total_revenue: number; last_invoice_date: string | null };
-
-  // Available credit = sum of issued (non-draft, non-voided) credit notes for
-  // the customer. Credit notes are stored with negative totals, so negating the
-  // sum yields a positive balance available to offset future invoices.
-  const credit = db
-    .query(`
-    SELECT -COALESCE(SUM(total), 0) as available_credit
-    FROM invoices
-    WHERE customer_id = ? AND type = 'credit_note' AND deleted_at IS NULL
-      AND status NOT IN ('draft', 'voided')
-  `)
-    .get(id) as { available_credit: number };
+    .get(id) as {
+    invoice_count: number;
+    credit_note_count: number;
+    total_revenue: number;
+    last_invoice_date: string | null;
+    outstanding: number;
+  };
 
   const portal = db.query("SELECT token FROM portal_tokens WHERE customer_id = ?").get(id) as {
     token: string;
   } | null;
 
   return {
-    ...customer,
+    ...withCustomFields(customer),
     ...stats,
     tags: getTagsForItem(id, "customer"),
-    available_credit: credit.available_credit,
+    available_credit: round2(freeCredit(id, todayIso())),
     portal_token: portal?.token ?? null,
+    statement_recipients: statementRecipients(customer),
   };
 }
 
-type CustomerInput = Partial<Customer> & { tags?: string[] };
+type CustomerInput = Partial<Omit<Customer, "invoice_number_start">> & {
+  tags?: string[];
+  /** Values of custom fields by key, checked already. Left out on an update, they stay. */
+  custom_fields?: Record<string, FieldValue>;
+  /** The sequence their next invoice takes; null goes back to the usual one. */
+  invoice_number_next?: number | null;
+};
 
-export function createCustomer(data: CustomerInput): Customer & { tags: string[] } {
+/** The extra addresses to store: no repeats, not the main one, null when none are left. */
+function extraEmails(value: string | null | undefined, main: string | undefined | null) {
+  const list = parseAddressList(value ?? "") ?? [];
+  return list.filter((a) => a.toLowerCase() !== main?.toLowerCase()).join(", ") || null;
+}
+
+/** The invoice start to store: a new one, or the stored one under the customer's new name. */
+function invoiceNumberStart(
+  data: CustomerInput,
+  existing?: Pick<Customer, "name" | "invoice_number_start">,
+): string | null {
+  const next = data.invoice_number_next;
+  if (next === null) return null;
+  const stored = existing?.invoice_number_start
+    ? renamedInvoiceStart(existing.invoice_number_start, existing.name, data.name!)
+    : null;
+  // The sequence they are at anyway is no start of their own.
+  if (
+    next === undefined ||
+    next === numberSequence("invoice", undefined, undefined, data.name).next
+  )
+    return stored;
+  return customerInvoiceStart(data.name!, next);
+}
+
+/** The ids of the customers by the `nameKey()` of their name, for an import. The oldest of a name counts. */
+export function customerIdsByName(): Map<string, string> {
+  const rows = getDb().query("SELECT id, name FROM customers ORDER BY created_at, rowid").all() as {
+    id: string;
+    name: string;
+  }[];
+  return new Map(rows.reverse().map(({ id, name }) => [nameKey(name.trim()), id]));
+}
+
+export function createCustomer(
+  data: CustomerInput,
+): Customer & CustomFieldValues & { tags: string[] } {
   const db = getDb();
+  const numberStart = invoiceNumberStart(data);
   const id = crypto.randomBytes(16).toString("hex");
 
   db.run(
-    `INSERT INTO customers (id, name, email, phone, address_line1, address_line2, city, state, postal_code, country, tax_id, notes, language, default_template_id, currency)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO customers (id, name, contact_person, email, extra_emails, phone, address_line1, address_line2, city, state, postal_code, country, tax_id, notes, language, default_template_id, currency, statement_auto, statement_to, invoice_number_start)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       data.name!,
+      data.contact_person || null,
       data.email || null,
+      extraEmails(data.extra_emails, data.email),
       data.phone || null,
       data.address_line1 || null,
       data.address_line2 || null,
@@ -190,13 +254,18 @@ export function createCustomer(data: CustomerInput): Customer & { tags: string[]
       data.language || null,
       data.default_template_id || null,
       data.currency || null,
+      data.statement_auto ?? 1,
+      data.statement_to || null,
+      numberStart,
     ],
   );
 
+  if (data.invoice_number_next && numberStart) dropSharedInvoiceStarts(data.name!, id);
   if (data.tags) setItemTags(id, "customer", data.tags);
+  replaceFields("customers", id, data.custom_fields);
 
   return {
-    ...(db.query("SELECT * FROM customers WHERE id = ?").get(id) as Customer),
+    ...withCustomFields(db.query("SELECT * FROM customers WHERE id = ?").get(id) as Customer),
     tags: getTagsForItem(id, "customer"),
   };
 }
@@ -204,20 +273,45 @@ export function createCustomer(data: CustomerInput): Customer & { tags: string[]
 export function updateCustomer(
   id: string,
   data: CustomerInput,
-): (Customer & { tags: string[] }) | null {
+): (Customer & CustomFieldValues & { tags: string[] }) | null {
   const db = getDb();
-  const existing = db.query("SELECT id FROM customers WHERE id = ?").get(id);
+  const existing = db
+    .query(
+      "SELECT id, name, contact_person, extra_emails, statement_auto, statement_to, invoice_number_start FROM customers WHERE id = ?",
+    )
+    .get(id) as Pick<
+    Customer,
+    | "id"
+    | "name"
+    | "contact_person"
+    | "extra_emails"
+    | "statement_auto"
+    | "statement_to"
+    | "invoice_number_start"
+  > | null;
   if (!existing) return null;
 
+  // A client that does not send contact_person, extra_emails, statement_auto or
+  // statement_to (a mobile app from before the fields) keeps the stored ones;
+  // an empty string clears the texts.
+  const contactPerson =
+    data.contact_person === undefined ? existing.contact_person : data.contact_person || null;
+  const extras = data.extra_emails === undefined ? existing.extra_emails : data.extra_emails;
+  const numberStart = invoiceNumberStart(data, existing);
+  const statementTo =
+    data.statement_to === undefined ? existing.statement_to : data.statement_to || null;
+
   db.run(
-    `UPDATE customers SET name = ?, email = ?, phone = ?, address_line1 = ?, address_line2 = ?,
+    `UPDATE customers SET name = ?, contact_person = ?, email = ?, extra_emails = ?, phone = ?, address_line1 = ?, address_line2 = ?,
      city = ?, state = ?, postal_code = ?, country = ?, tax_id = ?,
      notes = ?, language = ?, default_template_id = ?, currency = ?,
-     updated_at = datetime('now')
+     statement_auto = ?, statement_to = ?, invoice_number_start = ?, updated_at = datetime('now')
      WHERE id = ?`,
     [
       data.name!,
+      contactPerson,
       data.email || null,
+      extraEmails(extras, data.email),
       data.phone || null,
       data.address_line1 || null,
       data.address_line2 || null,
@@ -230,30 +324,67 @@ export function updateCustomer(
       data.language || null,
       data.default_template_id || null,
       data.currency || null,
+      data.statement_auto ?? existing.statement_auto,
+      statementTo,
+      numberStart,
       id,
     ],
   );
 
+  if (data.invoice_number_next && numberStart) dropSharedInvoiceStarts(data.name!, id);
   if (data.tags) setItemTags(id, "customer", data.tags);
+  replaceFields("customers", id, data.custom_fields);
 
   return {
-    ...(db.query("SELECT * FROM customers WHERE id = ?").get(id) as Customer),
+    ...withCustomFields(db.query("SELECT * FROM customers WHERE id = ?").get(id) as Customer),
     tags: getTagsForItem(id, "customer"),
   };
 }
 
-export function deleteCustomer(id: string): { success: boolean; error?: string } {
-  const db = getDb();
-  const invoiceCount = db
-    .query("SELECT COUNT(*) as count FROM invoices WHERE customer_id = ? AND deleted_at IS NULL")
-    .get(id) as { count: number };
+/** What still needs a customer, so that the app can say it in its own language. */
+export type CustomerUse = "invoices" | "trash" | "quotes" | "recurring";
 
-  if (invoiceCount.count > 0) {
-    return { success: false, error: "Cannot delete customer with existing invoices" };
+export function deleteCustomer(id: string): { success: boolean; error?: string; by?: CustomerUse } {
+  const db = getDb();
+  const has = (sql: string) => db.query(sql).get(id) != null;
+  const usedBy = (by: CustomerUse, error: string) => ({ success: false, error, by });
+  if (has("SELECT 1 FROM invoices WHERE customer_id = ? AND deleted_at IS NULL")) {
+    return usedBy("invoices", "Cannot delete customer with existing invoices");
+  }
+  if (has("SELECT 1 FROM invoices WHERE customer_id = ?")) {
+    return usedBy(
+      "trash",
+      "Cannot delete customer with invoices in the trash. Delete them permanently first.",
+    );
+  }
+  if (has("SELECT 1 FROM quotes WHERE customer_id = ? AND deleted_at IS NULL")) {
+    return usedBy("quotes", "Cannot delete customer with existing quotes");
+  }
+  if (has("SELECT 1 FROM recurring_invoices WHERE customer_id = ?")) {
+    return usedBy("recurring", "Cannot delete customer with recurring invoices");
   }
 
-  db.run("DELETE FROM customers WHERE id = ?", [id]);
-  removeItemTags(id, "customer");
+  db.transaction(() => {
+    // Deleted quotes have no way back, so they go with the customer.
+    const deletedQuotes = db.query("SELECT id FROM quotes WHERE customer_id = ?").all(id) as {
+      id: string;
+    }[];
+    for (const quote of deletedQuotes) removeItemTags(quote.id, "quote");
+    db.run("DELETE FROM quotes WHERE customer_id = ?", [id]);
+    // Expenses and received e-invoices only lose their link to the customer.
+    db.run(
+      "UPDATE expenses SET customer_id = NULL, updated_at = datetime('now') WHERE customer_id = ?",
+      [id],
+    );
+    // So do the schedules of expenses, which can't bill nobody.
+    db.run(
+      `UPDATE recurring_expenses SET customer_id = NULL, is_billable = 0,
+         updated_at = datetime('now') WHERE customer_id = ?`,
+      [id],
+    );
+    db.run("DELETE FROM customers WHERE id = ?", [id]);
+    removeItemTags(id, "customer");
+  })();
   return { success: true };
 }
 
@@ -300,10 +431,14 @@ export function disableCustomerPortal(id: string): boolean {
   return true;
 }
 
-export function getCustomerPortalToken(id: string): string | null {
-  const db = getDb();
-  const row = db.query("SELECT token FROM portal_tokens WHERE customer_id = ?").get(id) as {
-    token: string;
-  } | null;
+/** The token of a customer's portal link, or null when the portal is off or the link has expired. */
+export function customerPortalToken(id: string): string | null {
+  const row = getDb()
+    .query(
+      `SELECT t.token FROM portal_tokens t JOIN customers c ON c.id = t.customer_id
+       WHERE t.customer_id = ? AND c.portal_enabled = 1
+         AND (t.expires_at IS NULL OR t.expires_at > datetime('now'))`,
+    )
+    .get(id) as { token: string } | null;
   return row?.token ?? null;
 }

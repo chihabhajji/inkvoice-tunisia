@@ -1,9 +1,11 @@
-import { Clock, Menu, Search } from "lucide-react";
+import { Clock, PanelLeft, Search } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useCommandPalette } from "@/components/CommandPalette";
+import { headerIconButton } from "@/components/layout/header-icon-button";
 import { NotificationsDropdown } from "@/components/layout/NotificationsDropdown";
-import { Button } from "@/components/ui/button";
+import { usePageTrailStore } from "@/components/layout/page-trail";
+import { Slot } from "@/components/layout/slot-registry";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -18,7 +20,8 @@ import {
   type RecentEntity,
   subscribeRecentlyViewed,
 } from "@/lib/recently-viewed";
-import { useSettingsStore } from "@/stores/settings.store";
+import { cn } from "@/lib/utils";
+import { getNavItems } from "@/nav-registry";
 
 interface HeaderProps {
   onToggleSidebar: () => void;
@@ -31,12 +34,14 @@ const PATH_KEY: Record<string, string> = {
   recurring: "nav.recurring",
   customers: "nav.customers",
   products: "nav.products",
+  expenses: "nav.expenses",
   reports: "nav.reports",
   settings: "nav.settings",
   banking: "banking.title",
   contacts: "contacts.title",
   users: "nav.users",
   activity: "nav.activity",
+  account: "account.title",
   templates: "nav.templates",
 };
 
@@ -56,12 +61,11 @@ function entityPath(e: RecentEntity): string {
 const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPod|iPad/i.test(navigator.platform);
 
 export function Header({ onToggleSidebar }: HeaderProps) {
-  const { settings } = useSettingsStore();
   const location = useLocation();
   const navigate = useNavigate();
   const { t } = useTranslation();
   const openPalette = useCommandPalette((s) => s.setOpen);
-  const isDemoMode = settings.demo_mode === "true";
+  const trail = usePageTrailStore((s) => s.trail);
   const [recent, setRecent] = useState<RecentEntity[]>(() => getRecentlyViewed());
 
   useEffect(() => {
@@ -70,69 +74,119 @@ export function Header({ onToggleSidebar }: HeaderProps) {
 
   const crumb = useMemo(() => {
     const segments = location.pathname.split("/").filter(Boolean);
-    if (segments.length === 0) return t("nav.dashboard");
+    // The dashboard's own title says "Dashboard" right below.
+    if (segments.length === 0) return null;
     const root = segments[0];
-    const key = PATH_KEY[root];
-    return key ? t(key) : root.charAt(0).toUpperCase() + root.slice(1);
+    // Pages added by plugins and overlays are named as in the sidebar.
+    const key = PATH_KEY[root] ?? getNavItems().find((n) => n.to === `/${root}`)?.labelKey;
+    if (key) return t(key);
+    // An unknown section is named from its path, "time-tracking" as "Time tracking".
+    const words = root.replace(/[-_]+/g, " ");
+    return words.charAt(0).toUpperCase() + words.slice(1);
   }, [location.pathname, t]);
+
+  useEffect(() => {
+    const pageTitle = crumb ?? t("nav.dashboard");
+    document.title = pageTitle + " · Inkvoice";
+    return () => {
+      document.title = "Inkvoice";
+    };
+  }, [crumb, t]);
 
   return (
     <header className="flex flex-col">
-      {isDemoMode && (
-        <div className="mx-4 mt-4 mb-0 flex items-center justify-center gap-2 h-7 rounded-md bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 text-xs font-medium border border-amber-300/40 dark:border-amber-700/30">
-          {t("common.demo_mode")} — {t("common.demo_mode_notice")}
-        </div>
-      )}
-      <div className="px-4 pt-4 pb-3">
-        <div className="flex items-center gap-3 h-12 px-3 rounded-lg border border-black/[0.10] dark:border-white/[0.08] bg-white/70 dark:bg-[oklch(0.10_0.025_265/0.65)] backdrop-blur-xl backdrop-saturate-[1.3] shadow-[0_6px_18px_-8px_rgb(0_0_0/0.10),inset_0_0_0_1px_rgb(0_0_0/0.04)] dark:shadow-[0_6px_18px_-8px_rgb(0_0_0/0.7),inset_0_0_0_1px_rgb(255_255_255/0.04)]">
-          <Button
-            variant="ghost"
-            size="icon-sm"
+      <div className="border-b border-border bg-card">
+        <div className="flex items-center gap-2 h-[52px] pl-3 pr-4 md:pr-6">
+          <button
+            type="button"
+            className={headerIconButton}
             onClick={onToggleSidebar}
             aria-label={t("header.toggle_sidebar")}
           >
-            <Menu className="h-4 w-4" />
-          </Button>
-          <div className="font-mono text-[11px] uppercase tracking-[0.10em] text-muted-foreground/80 truncate">
-            Inkvoice <span className="opacity-60 mx-1">/</span> {crumb}
-          </div>
+            <PanelLeft />
+          </button>
+          {trail && trail.length > 0 ? (
+            <nav aria-label={t("a11y.breadcrumb")} className="min-w-0">
+              <ol className="flex min-w-0 items-center gap-1.5 text-sm text-muted-foreground">
+                {trail.map((item, index) => {
+                  const isLast = index === trail.length - 1;
+                  return (
+                    <li
+                      key={item.href ?? `current-${item.label}`}
+                      // The page's name gives way first, but never as far as a few letters.
+                      className={cn(
+                        "flex items-center gap-1.5",
+                        isLast ? "min-w-20 shrink-[99]" : "min-w-0",
+                      )}
+                    >
+                      {index > 0 && <span aria-hidden="true">/</span>}
+                      {isLast || !item.href ? (
+                        <span
+                          className={cn("truncate", isLast && "font-semibold text-foreground")}
+                          aria-current={isLast ? "page" : undefined}
+                        >
+                          {item.label}
+                        </span>
+                      ) : (
+                        <Link
+                          to={item.href}
+                          className="truncate transition-colors hover:text-foreground"
+                        >
+                          {item.label}
+                        </Link>
+                      )}
+                    </li>
+                  );
+                })}
+              </ol>
+            </nav>
+          ) : (
+            <div className="flex min-w-0 items-center gap-1.5 text-sm text-muted-foreground">
+              <span className={cn(!crumb && "font-semibold text-foreground")}>Inkvoice</span>
+              {crumb && (
+                <>
+                  <span aria-hidden="true">/</span>
+                  <span className="truncate font-semibold text-foreground">{crumb}</span>
+                </>
+              )}
+            </div>
+          )}
 
-          <div className="ml-auto flex items-center gap-2">
+          {/* The search box gives way before the path does, and the buttons never do. */}
+          <button
+            type="button"
+            onClick={() => openPalette(true)}
+            aria-label={t("command.open_palette")}
+            className="ml-auto hidden md:flex items-center gap-2 pl-2 pr-1.5 h-8 w-[280px] min-w-36 shrink-[9999] rounded-md border border-border-strong bg-card hover:bg-muted transition-colors text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+          >
+            <Search className="h-4 w-4 text-muted-foreground shrink-0" />
+            <span className="text-sm flex-1 min-w-0 truncate text-muted-foreground">
+              {t("command.search_or_jump")}
+            </span>
+            <kbd className="font-sans text-[11px] leading-4 text-muted-foreground border border-border bg-muted rounded-[3px] px-1 shrink-0">
+              {isMac ? "⌘K" : "Ctrl K"}
+            </kbd>
+          </button>
+
+          <div className="ml-auto flex shrink-0 items-center gap-1.5 md:ml-0">
             <button
               type="button"
-              onClick={() => openPalette(true)}
+              className={cn(headerIconButton, "md:hidden")}
               aria-label={t("command.open_palette")}
-              className="hidden md:flex items-center gap-2 px-2.5 h-8 rounded-md border border-border/80 bg-background/40 min-w-[220px] max-w-[300px] hover:bg-accent transition-colors text-left"
+              onClick={() => openPalette(true)}
             >
-              <Search className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-              <span className="text-[12.5px] flex-1 min-w-0 truncate text-muted-foreground/80">
-                {t("command.search_or_jump")}
-              </span>
-              <kbd className="font-mono text-[10px] text-muted-foreground/70 border border-border/70 rounded-sm px-1 py-px tracking-wider shrink-0">
-                {isMac ? "⌘K" : "Ctrl K"}
-              </kbd>
+              <Search />
             </button>
-
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              className="md:hidden"
-              aria-label={t("command.open_palette")}
-              onClick={() => openPalette(true)}
-            >
-              <Search className="h-3.5 w-3.5" />
-            </Button>
 
             <DropdownMenu>
               <DropdownMenuTrigger
-                className="inline-flex items-center justify-center h-8 w-8 rounded-md border border-border/80 bg-background/40 text-muted-foreground hover:text-foreground hover:bg-accent transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                className={headerIconButton}
                 aria-label={t("command.recently_viewed")}
-                disabled={recent.length === 0}
               >
-                <Clock className="h-3.5 w-3.5" />
+                <Clock />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-72">
-                <div className="px-2 py-1 text-xs font-medium text-muted-foreground uppercase tracking-wider">
+                <div className="px-2 py-1 text-xs font-medium text-muted-foreground">
                   {t("command.recently_viewed")}
                 </div>
                 <DropdownMenuSeparator />
@@ -148,7 +202,7 @@ export function Header({ onToggleSidebar }: HeaderProps) {
                         onClick={() => navigate(entityPath(e))}
                         className="flex items-start gap-2"
                       >
-                        <span className="font-mono text-[9.5px] uppercase tracking-wider text-muted-foreground/80 mt-1 shrink-0">
+                        <span className="text-[11px] text-muted-foreground mt-0.5 shrink-0 capitalize">
                           {t(`command.type_${e.type}`)}
                         </span>
                         <div className="flex-1 min-w-0">
@@ -170,6 +224,7 @@ export function Header({ onToggleSidebar }: HeaderProps) {
               </DropdownMenuContent>
             </DropdownMenu>
 
+            <Slot name="header-right" />
             <NotificationsDropdown />
           </div>
         </div>

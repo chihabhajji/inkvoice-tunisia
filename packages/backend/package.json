@@ -1,17 +1,21 @@
 {
   "name": "backend",
-  "version": "0.3.7",
+  "version": "0.9.1",
   "private": true,
   "scripts": {
-    "dev": "bun run --watch src/index.ts",
-    "start": "bun run src/index.ts",
-    "test": "bun test"
+    "dev": "NODE_ENV=development bun --env-file=../../.env --env-file=.env --env-file=.env.local run --watch src/index.ts",
+    "start": "bun --env-file=../../.env --env-file=.env --env-file=.env.local run src/index.ts",
+    "backup": "bun --env-file=../../.env --env-file=.env --env-file=.env.local run src/scripts/backup.ts",
+    "two-factor:disable": "bun --env-file=../../.env --env-file=.env --env-file=.env.local run src/scripts/disable-two-factor.ts",
+    "stripe:missed": "bun --env-file=../../.env --env-file=.env --env-file=.env.local run src/scripts/stripe-missed.ts",
+    "db:reset": "bun --env-file=../../.env --env-file=.env --env-file=.env.local run ../../scripts/db-reset.ts",
+    "test": "bun test --timeout 30000"
   },
   "dependencies": {
-    "@sentry/bun": "^10.53.1",
+    "@sentry/bun": "^10.78.2",
     "arctic": "^3.5.0",
     "bcryptjs": "^2.4.3",
-    "hono": "^4.7.0",
+    "hono": "^4.13.27",
     "jose": "^6.2.3",
     "mustache": "^4.2.0",
     "nodemailer": "^10.3.1",

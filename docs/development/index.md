@@ -4,7 +4,7 @@
 
 ### Prerequisites
 
-- [Bun](https://bun.sh) (latest stable)
+- [Bun](https://bun.sh) 1.4.4 or newer
 - [Node.js](https://nodejs.org) 18+ (for VitePress docs only)
 - Git
 
@@ -58,10 +58,10 @@ inkvoice/
 ## Running Tests
 
 ```bash
-bun test
+bun test --timeout 30000
 ```
 
-Tests use `bun:test` with in-memory SQLite databases.
+Some tests set up a whole database or read many PDFs, which can take longer than the five seconds Bun allows by default. `bun run check` runs them all with the linter and the type check. Tests use `bun:test` with in-memory SQLite databases.
 
 ## Building
 
@@ -92,8 +92,8 @@ bun run lint:fix
 Inkvoice supports multiple languages. When adding or changing user-facing text:
 
 1. Use `t("namespace.key")` instead of hardcoded strings
-2. Add the key to `packages/frontend/src/i18n/en.ts` and to every other language file (`tr.ts`, `es.ts`, `de.ts`, `fr.ts`)
-3. English (`en.ts`) is the type source — all other language files must match its shape
+2. Add the key to `packages/frontend/src/i18n/locales/en.json` and to every other language file there (`tr.json`, `es.json`, `de.json`, `fr.json`)
+3. English (`en.json`) is the type source, and all other language files must match its shape
 
 ## Database Migrations
 

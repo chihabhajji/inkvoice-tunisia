@@ -12,6 +12,7 @@ import {
   safeFetchText,
 } from "../utils/safe-fetch";
 import { getBuiltinTemplateByName, readTemplateFile } from "./builtin-templates";
+import { documentLocale, type IssuedLanguage, templateLanguage } from "./document-words";
 
 const MAX_TEMPLATE_SIZE = 128 * 1024; // 128KB
 
@@ -51,9 +52,60 @@ export function getDefaultTemplate(): Template | null {
   return db.query("SELECT * FROM templates WHERE is_default = 1 LIMIT 1").get() as Template | null;
 }
 
+/**
+ * The template a document prints with: its own, else its customer's, else the
+ * default one. The customer's lets you bill one of them in a design of their
+ * own without setting it on every invoice.
+ */
+export function templateFor(document: { template_id: string | null; customer_id: string }) {
+  const own = document.template_id ? getTemplate(document.template_id) : null;
+  if (own) return own;
+  const customer = getDb()
+    .query("SELECT default_template_id FROM customers WHERE id = ?")
+    .get(document.customer_id) as { default_template_id: string | null } | null;
+  const theirs = customer?.default_template_id ? getTemplate(customer.default_template_id) : null;
+  return theirs ?? getDefaultTemplate();
+}
+
+/**
+ * The language a document prints in. One with only the workspace's takes its
+ * template's, if that has one; amounts then keep the number format of Settings.
+ * `hadNoLanguage` says that a document went out before documents had a language
+ * (0.9.0), `before` is its template when that is a built-in one.
+ */
+export function printedLanguage(
+  document: IssuedLanguage & { template_id: string | null; customer_id: string },
+  customerLanguage: string | null | undefined,
+  settings: Record<string, string>,
+): {
+  locale: string;
+  localeOverride: string | undefined;
+  hadNoLanguage: boolean;
+  before: string | undefined;
+} {
+  const { locale, localeOverride, hadNoLanguage, isRegion } = documentLocale(
+    document,
+    customerLanguage,
+    settings,
+  );
+  if (hadNoLanguage) {
+    const template = templateFor(document);
+    const before = template?.type === "builtin" ? template.name : undefined;
+    return { locale, localeOverride, hadNoLanguage, before };
+  }
+  const own = isRegion ? templateLanguage(templateFor(document)?.html_content) : undefined;
+  return own
+    ? { locale: own, localeOverride: undefined, hadNoLanguage, before: undefined }
+    : { locale, localeOverride, hadNoLanguage, before: undefined };
+}
+
 export function createTemplate(data: Partial<Template>): Template {
   const db = getDb();
   const id = crypto.randomBytes(16).toString("hex");
+  // Same pass as an installed template gets. Defence in depth only: what
+  // keeps a template's markup from running is the CSP its rendered document
+  // carries (see withDocumentCsp).
+  const htmlContent = sanitizeHtml(data.html_content ?? "");
 
   db.run(
     "INSERT INTO templates (id, name, description, html_content, css_content, type, is_default) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -61,7 +113,7 @@ export function createTemplate(data: Partial<Template>): Template {
       id,
       data.name!,
       data.description || null,
-      data.html_content!,
+      htmlContent,
       data.css_content || null,
       data.type || "custom",
       data.is_default ?? 0,
@@ -81,18 +133,12 @@ export function updateTemplate(id: string, data: Partial<Template>): Template | 
 
   // Preserve is_default if not explicitly provided
   const isDefault = data.is_default !== undefined ? data.is_default : existing.is_default;
+  const htmlContent = sanitizeHtml(data.html_content ?? "");
 
   db.run(
     `UPDATE templates SET name = ?, description = ?, html_content = ?, css_content = ?,
      is_default = ?, updated_at = datetime('now') WHERE id = ?`,
-    [
-      data.name!,
-      data.description || null,
-      data.html_content!,
-      data.css_content || null,
-      isDefault,
-      id,
-    ],
+    [data.name!, data.description || null, htmlContent, data.css_content || null, isDefault, id],
   );
 
   return db.query("SELECT * FROM templates WHERE id = ?").get(id) as Template;

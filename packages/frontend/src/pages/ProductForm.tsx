@@ -1,24 +1,29 @@
-import { Save } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api } from "@/api/client";
-import { Breadcrumbs } from "@/components/shared/Breadcrumbs";
+import { taxLabel } from "@/components/invoice-form/types";
+import { usePageTrail } from "@/components/layout/page-trail";
 import { FormField } from "@/components/shared/FormField";
-import { Button } from "@/components/ui/button";
+import { FormPage } from "@/components/shared/FormPage";
+import { RecordPending } from "@/components/shared/LoadFailed";
+import { MoneyInput } from "@/components/shared/MoneyInput";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { NumberInput } from "@/components/ui/number-input";
+import { NativeSelect } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
 import { useCan } from "@/hooks/use-can";
+import { builtinCategoriesFirst, useCategoryLabel } from "@/hooks/use-category-label";
 import { isPositive, maxLength, required, useFormValidation } from "@/hooks/use-form-validation";
+import { builtinUnitsFirst, isBuiltinUnit, useUnitLabel } from "@/hooks/use-unit-label";
+import { useDirty } from "@/hooks/use-unsaved-changes";
 import { useTranslation } from "@/i18n";
 import { formatApiError } from "@/lib/format-api-error";
 import { markRowHighlight } from "@/lib/highlight-row";
+import { listPath } from "@/lib/list-address";
 import { pushRecentlyViewed } from "@/lib/recently-viewed";
-import { moneyDecimals } from "@/lib/utils";
-import { useSettingsStore } from "@/stores/settings.store";
 
 interface Props {
   onSave: () => void;
@@ -29,7 +34,9 @@ export default function ProductForm({ onSave }: Props) {
   const navigate = useNavigate();
   const location = useLocation();
   const { t } = useTranslation();
-  const currency = useSettingsStore((s) => s.settings.currency);
+  const activeHintId = useId();
+  const unitLabel = useUnitLabel();
+  const categoryLabel = useCategoryLabel();
   const isEdit = !!id && id !== "new";
   const can = useCan();
   // Without update rights the product opens read-only: same page, no saving.
@@ -37,10 +44,13 @@ export default function ProductForm({ onSave }: Props) {
   // Set when arriving via "Add product" from another page (e.g. the invoice
   // form): pre-fill the name and return to the caller on save.
   const navState = location.state as { returnTo?: string; prefillName?: string } | null;
+  // An empty form in place of a product that is not there would be saved over it.
+  const [ready, setReady] = useState(!isEdit);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
   const [taxDefs, setTaxDefs] = useState<any[]>([]);
-  const [categories, setCategories] = useState<any[]>([]);
-  const [units, setUnits] = useState<any[]>([]);
+  const [categories, setCategories] = useState<{ name: string }[]>([]);
+  const [units, setUnits] = useState<{ name: string; symbol: string | null }[]>([]);
   const [form, setForm] = useState({
     name: navState?.prefillName ?? "",
     description: "",
@@ -51,6 +61,8 @@ export default function ProductForm({ onSave }: Props) {
     tax_id: "",
     is_active: 1,
   });
+
+  const { dirty, markSaved } = useDirty(form);
 
   const { validateAll, onBlur, onChange, getError } = useFormValidation({
     name: [
@@ -76,7 +88,7 @@ export default function ProductForm({ onSave }: Props) {
     if (isEdit) {
       api.getProduct(id).then((r) => {
         const d = r.data;
-        setForm({
+        const loaded = {
           name: d.name || "",
           description: d.description || "",
           sku: d.sku || "",
@@ -85,7 +97,10 @@ export default function ProductForm({ onSave }: Props) {
           category: d.category || "service",
           tax_id: d.tax_id || "",
           is_active: d.is_active ?? 1,
-        });
+        };
+        setForm(loaded);
+        markSaved(loaded);
+        setReady(true);
         if (d.name) {
           pushRecentlyViewed({
             type: "product",
@@ -94,9 +109,9 @@ export default function ProductForm({ onSave }: Props) {
             sublabel: d.sku ?? undefined,
           });
         }
-      });
+      }, setLoadError);
     }
-  }, [id, isEdit]);
+  }, [id, isEdit, markSaved]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -126,40 +141,30 @@ export default function ProductForm({ onSave }: Props) {
     onChange(field as any, newForm as any);
   };
 
+  usePageTrail([
+    { label: t("nav.products"), href: "/products/all" },
+    {
+      label: isEdit ? form.name || t("products.edit_product") : t("products.new_product"),
+    },
+  ]);
+
+  if (!ready) return <RecordPending error={loadError} />;
+
+  // Built-in categories first, as on the list; a category no longer in the list
+  // still shows, so the product keeps it until someone picks another.
+  const categoryNames = builtinCategoriesFirst([
+    ...categories.map((c) => c.name),
+    ...(categories.some((c) => c.name === form.category) ? [] : [form.category]),
+  ]);
   return (
-    <form onSubmit={handleSubmit} className="max-w-2xl space-y-6" noValidate>
-      <div className="flex flex-col md:flex-row md:items-end md:justify-between gap-3 mb-2">
-        <div>
-          <Breadcrumbs
-            items={[
-              { label: t("nav.dashboard"), href: "/" },
-              { label: t("nav.products"), href: "/products/all" },
-              {
-                label: isEdit ? form.name || t("products.edit_product") : t("products.new_product"),
-              },
-            ]}
-          />
-          <h1 className="text-2xl font-semibold tracking-tight mt-2">
-            {readOnly ? form.name : isEdit ? t("products.edit_product") : t("products.new_product")}
-          </h1>
-        </div>
-        <div className="flex gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => navigate(navState?.returnTo || "/products/all")}
-          >
-            {readOnly ? t("common.back") : t("common.cancel")}
-          </Button>
-          {!readOnly && (
-            <Button type="submit" size="sm" disabled={loading}>
-              <Save className="h-4 w-4" />
-              {loading ? t("common.saving") : t("common.save")}
-            </Button>
-          )}
-        </div>
-      </div>
+    <FormPage
+      title={readOnly ? form.name : isEdit ? t("products.edit_product") : t("products.new_product")}
+      onSubmit={handleSubmit}
+      onCancel={() => navigate(navState?.returnTo || listPath("/products"))}
+      submitLabel={readOnly ? undefined : t("common.save")}
+      submitting={loading}
+      dirty={dirty}
+    >
       <fieldset disabled={readOnly} className="min-w-0 space-y-6">
         <Card>
           <CardHeader>
@@ -194,11 +199,50 @@ export default function ProductForm({ onSave }: Props) {
                   aria-invalid={!!getError("sku")}
                 />
               </FormField>
+              <FormField label={t("products.category")}>
+                <NativeSelect
+                  value={form.category}
+                  onChange={(e) => setField("category", e.target.value)}
+                >
+                  {categoryNames.map((name) => (
+                    <option key={name} value={name}>
+                      {categoryLabel(name)}
+                    </option>
+                  ))}
+                </NativeSelect>
+              </FormField>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Checkbox
+                  id="is_active"
+                  checked={!!form.is_active}
+                  onCheckedChange={(checked) => setForm({ ...form, is_active: checked ? 1 : 0 })}
+                  aria-describedby={activeHintId}
+                />
+                <Label htmlFor="is_active" className="text-sm font-normal">
+                  {t("common.active")}
+                </Label>
+              </div>
+              <p id={activeHintId} className="text-xs text-muted-foreground">
+                {t("products.active_hint")}
+              </p>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-sm">{t("products.pricing_and_tax")}</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <FormField label={t("products.unit_price")} error={getError("unit_price")} required>
-                <NumberInput
+                <MoneyInput
                   value={form.unit_price}
                   min={0}
-                  decimals={moneyDecimals(currency)}
+                  maxDecimals={6}
                   onValueChange={(v) => {
                     const newForm = { ...form, unit_price: v };
                     setForm(newForm);
@@ -208,73 +252,41 @@ export default function ProductForm({ onSave }: Props) {
                   aria-invalid={!!getError("unit_price")}
                 />
               </FormField>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-sm">{t("products.category")}</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="grid grid-cols-3 gap-4">
               <FormField label={t("products.unit")}>
-                <select
-                  value={form.unit}
-                  onChange={(e) => setField("unit", e.target.value)}
-                  className="form-select"
-                >
-                  {units.map((u: any) => (
-                    <option key={u.id} value={u.name}>
-                      {u.symbol ? `${u.name} (${u.symbol})` : u.name}
-                    </option>
-                  ))}
-                </select>
-              </FormField>
-              <FormField label={t("products.category")}>
-                <select
-                  value={form.category}
-                  onChange={(e) => setField("category", e.target.value)}
-                  className="form-select"
-                >
-                  {categories.map((cat: any) => (
-                    <option key={cat.id} value={cat.name}>
-                      {cat.name}
-                    </option>
-                  ))}
-                </select>
+                <NativeSelect value={form.unit} onChange={(e) => setField("unit", e.target.value)}>
+                  {builtinUnitsFirst(units.map((u) => u.name)).map((name) => {
+                    const unit = units.find((u) => u.name === name);
+                    // A built-in unit shows its translated name alone; a unit someone
+                    // added also shows its symbol, where that says something more.
+                    const showSymbol =
+                      !isBuiltinUnit(name) &&
+                      unit?.symbol &&
+                      unit.symbol.toLowerCase() !== name.toLowerCase();
+                    return (
+                      <option key={name} value={name}>
+                        {showSymbol ? `${name} (${unit?.symbol})` : unitLabel(name)}
+                      </option>
+                    );
+                  })}
+                </NativeSelect>
               </FormField>
               <FormField label={t("products.default_tax")}>
-                <select
+                <NativeSelect
                   value={form.tax_id}
                   onChange={(e) => setField("tax_id", e.target.value)}
-                  className="form-select"
                 >
                   <option value="">{t("products.no_default_tax")}</option>
                   {taxDefs.map((td: any) => (
                     <option key={td.id} value={td.id}>
-                      {td.name} ({td.rate}%)
+                      {taxLabel(td)}
                     </option>
                   ))}
-                </select>
+                </NativeSelect>
               </FormField>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                id="is_active"
-                checked={!!form.is_active}
-                onChange={(e) => setForm({ ...form, is_active: e.target.checked ? 1 : 0 })}
-                className="rounded"
-              />
-              <Label htmlFor="is_active" className="text-sm font-normal">
-                {t("common.active")}
-              </Label>
             </div>
           </CardContent>
         </Card>
       </fieldset>
-    </form>
+    </FormPage>
   );
 }

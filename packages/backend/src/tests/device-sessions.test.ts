@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { unlinkSync } from "node:fs";
 import type { Hono } from "hono";
 import { createApp } from "../app";
@@ -166,6 +167,7 @@ describe("POST /api/v1/auth/device-sessions", () => {
         "role",
         "permissions",
         "access",
+        "language",
       ].sort(),
     );
   });
@@ -191,6 +193,34 @@ describe("POST /api/v1/auth/device-sessions", () => {
         code: "INVALID_CREDENTIALS",
       });
     }
+  });
+
+  test("accepts a browser client, with only a name and platform", async () => {
+    const { res, body } = await signIn("admin", ADMIN_PASS, {
+      name: "Time tracker extension",
+      platform: "browser",
+    });
+    expect(res.status).toBe(201);
+    expect(body.data.session.platform).toBe("browser");
+
+    const list = await request("/api/v1/auth/device-sessions", { bearer: body.data.token });
+    const current = ((await list.json()) as any).data.find((s: any) => s.current);
+    expect(current.platform).toBe("browser");
+  });
+
+  test("accepts a Mac app and lists it as one", async () => {
+    const { res, body } = await signIn("admin", ADMIN_PASS, {
+      name: "Office Mac",
+      platform: "macos",
+      model: "Mac16,12",
+      os_version: "27.2",
+      app_version: "1.0.0",
+    });
+    expect(res.status).toBe(201);
+
+    const list = await request("/api/v1/auth/device-sessions", { bearer: body.data.token });
+    const current = ((await list.json()) as any).data.find((s: any) => s.current);
+    expect(current).toMatchObject({ name: "Office Mac", platform: "macos", os_version: "27.2" });
   });
 
   test("validates the device", async () => {
@@ -410,7 +440,8 @@ describe("listing and revoking", () => {
     const s = await newSession("member", MEMBER_PASS);
     const resetToken = "r".repeat(64);
     getDb().run("INSERT INTO password_reset_tokens (token, user_id, expires_at) VALUES (?, ?, ?)", [
-      resetToken,
+      // Stored as its SHA-256, the way forgot-password writes it.
+      createHash("sha256").update(resetToken).digest("hex"),
       memberId,
       new Date(Date.now() + 3_600_000).toISOString(),
     ]);

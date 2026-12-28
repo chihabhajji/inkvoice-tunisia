@@ -1,4 +1,5 @@
 import { Input } from "@/components/ui/input";
+import { NativeSelect } from "@/components/ui/native-select";
 import { type TFunction, useTranslation } from "@/i18n";
 
 // Stored as this English text whatever the UI language: the backend prints a
@@ -6,22 +7,21 @@ import { type TFunction, useTranslation } from "@/i18n";
 const PRESET_VALUES = ["Due on receipt", "Net 7", "Net 14", "Net 30", "Net 60"] as const;
 const CUSTOM_SENTINEL = "__custom__";
 
-/** A stored preset in the UI language; custom terms as typed. */
+export const PAYMENT_TERM_PRESETS: readonly string[] = PRESET_VALUES;
+
+/** Whether `terms` is one of the stored presets rather than custom text. */
+export function isPresetTerms(terms: string): boolean {
+  return PAYMENT_TERM_PRESETS.includes(terms);
+}
+
+/**
+ * A stored preset in the UI language, worded as the invoice form's due date
+ * choices ("30 days", "On receipt"); custom terms as typed.
+ */
 export function paymentTermsLabel(terms: string, t: TFunction): string {
-  switch (terms) {
-    case "Due on receipt":
-      return t("settings.payment_terms_due_on_receipt");
-    case "Net 7":
-      return t("settings.payment_terms_net_7");
-    case "Net 14":
-      return t("settings.payment_terms_net_14");
-    case "Net 30":
-      return t("settings.payment_terms_net_30");
-    case "Net 60":
-      return t("settings.payment_terms_net_60");
-    default:
-      return terms;
-  }
+  const days = isPresetTerms(terms) ? paymentTermsToDays(terms) : null;
+  if (days === null) return terms;
+  return days === 0 ? t("invoice_form.due_on_receipt") : t("invoice_form.due_days", { days });
 }
 
 /**
@@ -38,16 +38,21 @@ export function paymentTermsToDays(terms: string): number | null {
 interface Props {
   value: string;
   onChange: (value: string) => void;
+  id?: string;
+  "aria-describedby"?: string;
+  "aria-invalid"?: boolean;
 }
 
-export function PaymentTermsPicker({ value, onChange }: Props) {
+export function PaymentTermsPicker({ value, onChange, id, ...aria }: Props) {
   const { t } = useTranslation();
   const isPreset = (PRESET_VALUES as readonly string[]).includes(value);
   const mode = !value ? "" : isPreset ? value : CUSTOM_SENTINEL;
 
   return (
     <div className="flex gap-2">
-      <select
+      <NativeSelect
+        id={id}
+        {...aria}
         value={mode}
         onChange={(e) => {
           const next = e.target.value;
@@ -55,7 +60,7 @@ export function PaymentTermsPicker({ value, onChange }: Props) {
           else if (next === CUSTOM_SENTINEL) onChange(value && !isPreset ? value : " ");
           else onChange(next);
         }}
-        className="form-select flex-1"
+        className="flex-1"
       >
         <option value="">{t("settings.payment_terms_none")}</option>
         {PRESET_VALUES.map((preset) => (
@@ -64,12 +69,13 @@ export function PaymentTermsPicker({ value, onChange }: Props) {
           </option>
         ))}
         <option value={CUSTOM_SENTINEL}>{t("settings.payment_terms_custom")}</option>
-      </select>
+      </NativeSelect>
       {mode === CUSTOM_SENTINEL && (
         <Input
           className="flex-1"
           value={value}
           onChange={(e) => onChange(e.target.value)}
+          aria-label={t("settings.payment_terms_custom_text")}
           autoFocus
         />
       )}

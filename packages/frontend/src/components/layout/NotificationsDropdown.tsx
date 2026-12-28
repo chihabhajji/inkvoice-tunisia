@@ -2,6 +2,8 @@ import { Bell, Check } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "@/api/client";
+import { useInvoiceNumberLabel } from "@/components/invoices/InvoiceNumber";
+import { headerIconButton } from "@/components/layout/header-icon-button";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -10,64 +12,26 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { usePersistentState } from "@/hooks/use-persistent-state";
+import { usePlural } from "@/hooks/use-plural";
 import { useTranslation } from "@/i18n";
+import { type ActivityEntry, activityActor, activityMetadata, chosenOptions } from "@/lib/activity";
+import { serverTime } from "@/lib/date";
 import { formatRelativeTime } from "@/lib/format-relative";
-
-interface ActivityItem {
-  id: string;
-  user_id: string | null;
-  user_name: string | null;
-  action: string;
-  resource_type: string;
-  resource_id: string | null;
-  metadata: string | null;
-  created_at: string;
-}
-
-/**
- * Whitelist of activity actions surfaced as user-facing notifications.
- * Everything else (logins, deletes, edits) goes only to the activity log
- * so the dropdown isn't flooded with routine bookkeeping.
- */
-const NOTIFICATION_ACTIONS = new Set([
-  "paid",
-  "voided",
-  "completed",
-  "viewed",
-  "portal_comment",
-  "create_credit_note",
-  "update_permissions",
-]);
+import {
+  isUnread,
+  NOTIFICATION_QUERY,
+  notificationLabel,
+  notificationPath,
+} from "@/lib/notifications";
 
 const POLL_INTERVAL = 60_000;
 
-function actionLabel(t: (k: string) => string, action: string): string {
-  return t(`notifications.action_${action}`) || action;
-}
-
-function actionPath(item: ActivityItem): string | null {
-  if (item.resource_type === "invoice" && item.resource_id) {
-    return `/invoices/${item.resource_id}`;
-  }
-  if (item.resource_type === "user" && item.resource_id) {
-    return `/users`;
-  }
-  return null;
-}
-
-function parseMeta(raw: string | null): Record<string, unknown> {
-  if (!raw) return {};
-  try {
-    return JSON.parse(raw) as Record<string, unknown>;
-  } catch {
-    return {};
-  }
-}
-
 export function NotificationsDropdown() {
   const { t } = useTranslation();
+  const plural = usePlural();
+  const numberLabel = useInvoiceNumberLabel();
   const navigate = useNavigate();
-  const [items, setItems] = useState<ActivityItem[]>([]);
+  const [items, setItems] = useState<ActivityEntry[]>([]);
   // Persist per-user "last read" timestamp so the unread badge survives reloads.
   const [lastReadAt, setLastReadAt] = usePersistentState<string>(
     "inkvoice-notifications-last-read",
@@ -76,12 +40,8 @@ export function NotificationsDropdown() {
 
   const fetchItems = useCallback(async () => {
     try {
-      // Explicit page=1 matches the Activity page's URL shape and sidesteps
-      // any stale browser-cached response for the bare ?limit=30 URL.
-      const res = await api.listActivity({ page: "1", limit: "30" });
-      const all: ActivityItem[] = res.data?.items ?? [];
-      const filtered = all.filter((i) => NOTIFICATION_ACTIONS.has(i.action)).slice(0, 12);
-      setItems(filtered);
+      const res = await api.listActivity(NOTIFICATION_QUERY);
+      setItems(res.data?.items ?? []);
     } catch {
       // Polling failure isn't worth surfacing to the user.
     }
@@ -94,7 +54,7 @@ export function NotificationsDropdown() {
   }, [fetchItems]);
 
   const unreadCount = useMemo(
-    () => items.filter((i) => i.created_at > lastReadAt).length,
+    () => items.filter((i) => isUnread(i.created_at, lastReadAt)).length,
     [items, lastReadAt],
   );
 
@@ -108,16 +68,14 @@ export function NotificationsDropdown() {
         if (open && unreadCount > 0) markAllRead();
       }}
     >
-      <DropdownMenuTrigger
-        className="inline-flex items-center justify-center h-8 w-8 rounded-md border border-border/80 bg-background/40 text-muted-foreground hover:text-foreground hover:bg-accent transition-colors relative"
-        aria-label={t("notifications.aria_label")}
-      >
-        <Bell className="h-3.5 w-3.5" />
+      <DropdownMenuTrigger className={headerIconButton} aria-label={t("notifications.aria_label")}>
+        <Bell />
         {unreadCount > 0 && (
+          // A corner badge, so the button keeps the size of the header's other icon buttons.
           <span
             role="status"
-            className="absolute -top-1 -right-1 inline-flex items-center justify-center h-4 min-w-4 px-1 rounded-full bg-rose-500 text-white text-[10px] font-medium"
-            aria-label={t("notifications.unread_count", { count: String(unreadCount) })}
+            className="absolute -top-1.5 -right-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-brand px-1 text-[10px] leading-4 font-semibold text-brand-foreground ring-2 ring-card"
+            aria-label={plural("notifications.unread_count", unreadCount)}
           >
             {unreadCount > 9 ? "9+" : unreadCount}
           </span>
@@ -125,7 +83,7 @@ export function NotificationsDropdown() {
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-80">
         <div className="px-2 py-1 flex items-center justify-between">
-          <span className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
+          <span className="text-xs font-medium text-muted-foreground">
             {t("notifications.title")}
           </span>
           {items.length > 0 && (
@@ -145,9 +103,14 @@ export function NotificationsDropdown() {
           </div>
         ) : (
           items.map((item) => {
-            const meta = parseMeta(item.metadata);
-            const isUnread = item.created_at > lastReadAt;
-            const path = actionPath(item);
+            const meta = activityMetadata(item);
+            const unread = isUnread(item.created_at, lastReadAt);
+            const path = notificationPath(item);
+            const number = meta.invoice_number ?? meta.quote_number;
+            const name = activityActor(item, t);
+            // A message already says who wrote it.
+            const named = item.action === "portal_comment";
+            const detail = typeof meta.preview === "string" ? meta.preview : chosenOptions(meta, t);
             return (
               <DropdownMenuItem
                 key={item.id}
@@ -156,24 +119,29 @@ export function NotificationsDropdown() {
               >
                 <span
                   className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${
-                    isUnread ? "bg-rose-500" : "bg-transparent"
+                    unread ? "bg-brand" : "bg-transparent"
                   }`}
                 />
                 <div className="flex-1 min-w-0">
                   <div className="text-[13px] leading-snug">
-                    <span className="font-medium">{actionLabel(t, item.action)}</span>
-                    {typeof meta.invoice_number === "string" && (
-                      <span className="text-muted-foreground"> · {meta.invoice_number}</span>
+                    <span className="font-medium">{t(notificationLabel(item), { name })}</span>
+                    {typeof number === "string" && (
+                      <span className="text-muted-foreground"> · {numberLabel(number)}</span>
                     )}
                   </div>
-                  {typeof meta.preview === "string" && (
+                  {detail && (
                     <div className="text-[11px] text-muted-foreground line-clamp-1 mt-0.5">
-                      {meta.preview}
+                      {detail}
+                    </div>
+                  )}
+                  {meta.unconfirmed === true && (
+                    <div className="text-[11px] text-warning mt-0.5">
+                      {t("notifications.quote_unconfirmed")}
                     </div>
                   )}
                   <div className="text-[11px] text-muted-foreground mt-0.5">
-                    {item.user_name ? `${item.user_name} · ` : ""}
-                    {formatRelativeTime(new Date(item.created_at).getTime(), t)}
+                    {item.user_name && !named ? `${name} · ` : ""}
+                    {formatRelativeTime(serverTime(item.created_at), t)}
                   </div>
                 </div>
               </DropdownMenuItem>

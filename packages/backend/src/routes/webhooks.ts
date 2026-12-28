@@ -1,6 +1,7 @@
 import type { Context } from "hono";
 import { Hono } from "hono";
 import { getGateway } from "../services/payment-gateways/registry";
+import { logger } from "../utils/logger";
 
 const webhooks = new Hono();
 
@@ -29,8 +30,12 @@ async function handleGatewayWebhook(c: Context, gatewayId: string) {
     await gateway.handleWebhook({ rawBody, headers: c.req.header() });
     return c.json({ received: true });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return c.json({ error: `Webhook error: ${message}` }, 400);
+    // The reason (bad signature, a provider message) is for the operator's
+    // log, not for whoever sent the request.
+    // Only its message: Stripe's error carries everything that was sent.
+    const reason = err instanceof Error ? err.message : String(err);
+    logger.warn({ reason, gateway: gatewayId }, "Gateway webhook rejected");
+    return c.json({ error: "Webhook rejected" }, 400);
   }
 }
 

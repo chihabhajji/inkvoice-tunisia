@@ -1,11 +1,21 @@
-import { Check, Copy, KeyRound, Plus, Trash2 } from "lucide-react";
+import { KeyRound, Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { api } from "@/api/client";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
+import { CopyButton } from "@/components/shared/CopyButton";
 import { FormField } from "@/components/shared/FormField";
+import { RevealSecretDialog } from "@/components/shared/RevealSecretDialog";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -14,9 +24,13 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { required, useFormValidation } from "@/hooks/use-form-validation";
+import { useOneAtATime } from "@/hooks/use-one-at-a-time";
 import { useTranslation } from "@/i18n";
+import { serverTime } from "@/lib/date";
 import { formatApiError } from "@/lib/format-api-error";
 import { formatRelativeTime } from "@/lib/format-relative";
+import { getPlugins } from "@/plugins/registry";
 
 interface ApiToken {
   id: string;
@@ -32,9 +46,11 @@ export function ApiTokensCard() {
   const [tokens, setTokens] = useState<ApiToken[]>([]);
   const [resources, setResources] = useState<string[]>([]);
   const [actions, setActions] = useState<string[]>([]);
+  const [plugins, setPlugins] = useState<string[]>([]);
   const [creating, setCreating] = useState(false);
   const [revealed, setRevealed] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const mcpUrl = `${window.location.origin}/api/v1/mcp`;
 
   const fetchTokens = useCallback(async () => {
     try {
@@ -42,6 +58,7 @@ export function ApiTokensCard() {
       setTokens(list.data ?? []);
       setResources(scopes.data?.resources ?? []);
       setActions(scopes.data?.actions ?? []);
+      setPlugins(scopes.data?.plugins ?? []);
     } catch (err) {
       toast.error(formatApiError(err, t));
     }
@@ -77,14 +94,24 @@ export function ApiTokensCard() {
   return (
     <>
       <Card className="mt-4">
-        <CardHeader className="flex-row items-start justify-between space-y-0">
-          <div>
-            <CardTitle className="text-sm">{t("api_tokens.title")}</CardTitle>
-            <p className="text-xs text-muted-foreground mt-1 max-w-md">{t("api_tokens.info")}</p>
-          </div>
-          <Button size="sm" variant="outline" onClick={() => setCreating(true)}>
-            <Plus className="h-3.5 w-3.5 mr-1.5" /> {t("api_tokens.generate")}
-          </Button>
+        <CardHeader>
+          <CardTitle className="text-sm">{t("api_tokens.title")}</CardTitle>
+          {/* Full width under the title and button, so it stays readable on phones. */}
+          <CardDescription className="col-span-2 space-y-1">
+            <p>{t("api_tokens.info")}</p>
+            <p>
+              {t("api_tokens.mcp_info")}{" "}
+              <span className="inline-flex max-w-full items-center gap-0.5 align-middle">
+                <code className="font-mono text-xs break-all text-foreground">{mcpUrl}</code>
+                <CopyButton value={mcpUrl} label={t("api_tokens.copy_mcp_url")} />
+              </span>
+            </p>
+          </CardDescription>
+          <CardAction className="row-span-1">
+            <Button size="sm" variant="outline" onClick={() => setCreating(true)}>
+              <Plus /> {t("api_tokens.generate")}
+            </Button>
+          </CardAction>
         </CardHeader>
         <CardContent>
           {tokens.length === 0 ? (
@@ -113,7 +140,7 @@ export function ApiTokensCard() {
                       <div className="text-[11px] text-muted-foreground">
                         {tk.last_used_at
                           ? t("api_tokens.last_used", {
-                              time: formatRelativeTime(new Date(tk.last_used_at).getTime(), t),
+                              time: formatRelativeTime(serverTime(tk.last_used_at), t),
                             })
                           : t("api_tokens.never_used")}
                       </div>
@@ -139,12 +166,18 @@ export function ApiTokensCard() {
           open={creating}
           resources={resources}
           actions={actions}
+          plugins={plugins}
           onOpenChange={setCreating}
           onCreate={handleCreate}
         />
       )}
 
-      <RevealTokenDialog token={revealed} onClose={() => setRevealed(null)} />
+      <RevealSecretDialog
+        value={revealed}
+        title={t("api_tokens.reveal_title")}
+        warning={t("api_tokens.reveal_warning")}
+        onClose={() => setRevealed(null)}
+      />
 
       <ConfirmDialog
         open={deletingId !== null}
@@ -167,12 +200,14 @@ function CreateTokenDialog({
   open,
   resources,
   actions,
+  plugins,
   onOpenChange,
   onCreate,
 }: {
   open: boolean;
   resources: string[];
   actions: string[];
+  plugins: string[];
   onOpenChange: (o: boolean) => void;
   onCreate: (data: { name: string; scopes: string[] }) => void | Promise<void>;
 }) {
@@ -180,25 +215,48 @@ function CreateTokenDialog({
   const [name, setName] = useState("");
   const [fullAccess, setFullAccess] = useState(true);
   const [scopes, setScopes] = useState<Set<string>>(new Set());
+  const { running, run } = useOneAtATime();
+  type Fields = { name: string; scopes: number };
+  const check = useFormValidation<Fields>({
+    name: [required(t("validation.required", { field: t("api_tokens.name") }))],
+    scopes: [(v) => (v > 0 ? undefined : t("api_tokens.scopes_required"))],
+  });
+  // Full access needs no scope picked.
+  const fields = (next: Partial<{ name: string; full: boolean; count: number }> = {}): Fields => {
+    const full = next.full ?? fullAccess;
+    return {
+      name: (next.name ?? name).trim(),
+      scopes: full ? 1 : (next.count ?? scopes.size),
+    };
+  };
 
   const toggleScope = (scope: string) => {
-    setScopes((prev) => {
-      const next = new Set(prev);
-      if (next.has(scope)) next.delete(scope);
-      else next.add(scope);
-      return next;
-    });
+    const next = new Set(scopes);
+    if (next.has(scope)) next.delete(scope);
+    else next.add(scope);
+    setScopes(next);
+    check.onChange("scopes", fields({ count: next.size }));
   };
 
   const submit = () => {
-    if (!name.trim()) return;
-    void onCreate({
-      name: name.trim(),
-      scopes: fullAccess ? [] : [...scopes],
-    });
+    if (!check.validateAll(fields())) return;
+    run("create", async () =>
+      onCreate({
+        name: name.trim(),
+        scopes: fullAccess ? [] : [...scopes],
+      }),
+    );
   };
 
-  const valid = name.trim() !== "" && (fullAccess || scopes.size > 0);
+  // Core resources, then one row per enabled plugin. A plugin's routes are the
+  // "plugins:<id>" resource; its row carries the plugin's own name.
+  const rows = [
+    ...resources.map((r) => ({ key: r, label: r, capitalize: true })),
+    ...plugins.map((id) => {
+      const nameKey = getPlugins().find((p) => p.id === id)?.nameKey;
+      return { key: `plugins:${id}`, label: nameKey ? t(nameKey) : id, capitalize: false };
+    }),
+  ];
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -207,44 +265,53 @@ function CreateTokenDialog({
           <DialogTitle>{t("api_tokens.generate_title")}</DialogTitle>
         </DialogHeader>
         <div className="space-y-4">
-          <FormField label={t("api_tokens.name")}>
+          <FormField label={t("api_tokens.name")} error={check.getError("name")} required>
             <Input
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                setName(e.target.value);
+                check.onChange("name", fields({ name: e.target.value }));
+              }}
               placeholder={t("api_tokens.name_placeholder")}
             />
           </FormField>
 
-          <FormField label={t("api_tokens.scopes")}>
+          <FormField label={t("api_tokens.scopes")} error={check.getError("scopes")} group>
             <label className="flex items-center gap-2 text-sm mb-2">
-              <input
-                type="checkbox"
-                className="rounded"
+              <Checkbox
                 checked={fullAccess}
-                onChange={(e) => setFullAccess(e.target.checked)}
+                onCheckedChange={(full) => {
+                  setFullAccess(full);
+                  check.onChange("scopes", fields({ full }));
+                }}
               />
               <span>
                 {t("api_tokens.full_access")}
-                <span className="text-muted-foreground"> — {t("api_tokens.full_access_hint")}</span>
+                <span className="text-muted-foreground"> · {t("api_tokens.full_access_hint")}</span>
               </span>
             </label>
 
             {!fullAccess && (
               <div className="rounded-md border border-border divide-y divide-border">
-                {resources.map((r) => (
+                {rows.map(({ key: r, label, capitalize }) => (
                   <div key={r} className="flex items-center justify-between px-3 py-2">
-                    <span className="text-sm capitalize">{r}</span>
+                    {/* The names are English: on a Turkish page "invoices" would read "İnvoices". */}
+                    <span
+                      lang={capitalize ? "en" : undefined}
+                      className={capitalize ? "text-sm capitalize" : "text-sm"}
+                    >
+                      {label}
+                    </span>
                     <div className="flex items-center gap-3">
                       {actions.map((a) => (
                         <label
                           key={a}
                           className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
                         >
-                          <input
-                            type="checkbox"
+                          <Checkbox
                             className="h-3 w-3"
                             checked={scopes.has(`${r}:${a}`)}
-                            onChange={() => toggleScope(`${r}:${a}`)}
+                            onCheckedChange={() => toggleScope(`${r}:${a}`)}
                           />
                           {a === "read" ? t("api_tokens.scope_read") : t("api_tokens.scope_write")}
                         </label>
@@ -257,67 +324,12 @@ function CreateTokenDialog({
           </FormField>
         </div>
         <DialogFooter>
-          <Button variant="ghost" onClick={() => onOpenChange(false)}>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
             {t("common.cancel")}
           </Button>
-          <Button onClick={submit} disabled={!valid}>
+          <Button onClick={submit} disabled={running.has("create")}>
             {t("api_tokens.generate")}
           </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-function RevealTokenDialog({ token, onClose }: { token: string | null; onClose: () => void }) {
-  const { t } = useTranslation();
-  const [copied, setCopied] = useState(false);
-
-  const copy = async () => {
-    if (!token) return;
-    try {
-      await navigator.clipboard.writeText(token);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      toast.error(formatApiError(new Error("clipboard"), t));
-    }
-  };
-
-  return (
-    <Dialog
-      open={token !== null}
-      onOpenChange={(o) => {
-        if (!o) onClose();
-      }}
-    >
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>{t("api_tokens.reveal_title")}</DialogTitle>
-        </DialogHeader>
-        <div className="space-y-3">
-          <p className="text-sm text-amber-600 dark:text-amber-400">
-            {t("api_tokens.reveal_warning")}
-          </p>
-          <div className="flex items-center gap-2">
-            <code className="flex-1 min-w-0 truncate rounded-md border border-border bg-muted px-3 py-2 text-xs font-mono">
-              {token}
-            </code>
-            <Button size="sm" variant="outline" onClick={copy}>
-              {copied ? (
-                <>
-                  <Check className="h-3.5 w-3.5 mr-1.5" /> {t("api_tokens.copied")}
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3.5 w-3.5 mr-1.5" /> {t("api_tokens.copy")}
-                </>
-              )}
-            </Button>
-          </div>
-        </div>
-        <DialogFooter>
-          <Button onClick={onClose}>{t("api_tokens.done")}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

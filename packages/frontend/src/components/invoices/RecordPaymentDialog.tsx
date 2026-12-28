@@ -2,22 +2,25 @@ import { Loader2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { api } from "@/api/client";
+import { ConfirmationCheckbox } from "@/components/invoices/ConfirmationCheckbox";
+import { PaymentMethodField } from "@/components/invoices/PaymentMethodField";
+import { DatePicker } from "@/components/shared/DatePicker";
+import { FormDialog } from "@/components/shared/FormDialog";
 import { FormField } from "@/components/shared/FormField";
+import { MoneyInput } from "@/components/shared/MoneyInput";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { Checkbox } from "@/components/ui/checkbox";
+import { DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { NumberInput } from "@/components/ui/number-input";
 import { Textarea } from "@/components/ui/textarea";
+import { useConfirmationChoice } from "@/hooks/use-confirmation-choice";
+import { useDirty } from "@/hooks/use-unsaved-changes";
 import { useTranslation } from "@/i18n";
 import { todayIso } from "@/lib/date";
 import { formatApiError } from "@/lib/format-api-error";
-import { formatCurrency, moneyDecimals, roundMoney } from "@/lib/utils";
+import { toastPayment } from "@/lib/payment-confirmation";
+import type { DiscountOffer } from "@/lib/portal-payment";
+import { formatCurrency, formatDate, moneyDecimals, roundMoney } from "@/lib/utils";
 
 interface Props {
   open: boolean;
@@ -25,13 +28,17 @@ interface Props {
   invoiceId: string;
   balanceDue: number;
   currency: string;
-  /** Early-payment discount offer on the invoice, when configured. */
+  /** The early-payment discount the invoice offered its customer: what it says counts. */
+  offer?: DiscountOffer | null;
+  /** The discount set on an invoice that says nothing of it, when configured. */
   cashDiscount?: {
     type: string | null;
     value: number;
     days: number;
     issueDate: string;
   } | null;
+  /** Who the invoice's emails go to. */
+  recipients: string[];
   onSuccess: () => void;
 }
 
@@ -47,7 +54,9 @@ export function RecordPaymentDialog({
   invoiceId,
   balanceDue,
   currency,
+  offer = null,
   cashDiscount = null,
+  recipients,
   onSuccess,
 }: Props) {
   const { t } = useTranslation();
@@ -58,8 +67,20 @@ export function RecordPaymentDialog({
   const [notes, setNotes] = useState("");
   const [applyDiscount, setApplyDiscount] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [amountError, setAmountError] = useState("");
+  // Customer credit used up is no money received.
+  const confirmation = useConfirmationChoice(recipients, method !== "credit");
+  const { reset: resetConfirmation } = confirmation;
+  const { dirty, markSaved } = useDirty({ amount, paymentDate, reference, notes, applyDiscount });
 
   const discountInfo = useMemo(() => {
+    if (offer) {
+      return {
+        available: offer.to_pay > 0 && offer.to_pay < balanceDue,
+        amount: roundMoney(balanceDue - offer.to_pay, currency),
+        deadline: offer.until,
+      };
+    }
     if (!cashDiscount || !cashDiscount.type || cashDiscount.days <= 0) {
       return { available: false, amount: 0, deadline: null };
     }
@@ -72,46 +93,57 @@ export function RecordPaymentDialog({
       amount,
       deadline: addDaysIso(cashDiscount.issueDate, cashDiscount.days),
     };
-  }, [cashDiscount, balanceDue, currency]);
+  }, [offer, cashDiscount, balanceDue, currency]);
 
-  const discountEligible =
-    discountInfo.available && !!discountInfo.deadline && paymentDate <= discountInfo.deadline;
+  const eligibleOn = (day: string) =>
+    discountInfo.available && !!discountInfo.deadline && day <= discountInfo.deadline;
+  const discountEligible = eligibleOn(paymentDate);
 
   useEffect(() => {
     if (open) {
-      setAmount(balanceDue);
-      setPaymentDate(todayIso());
-      setReference("");
-      setNotes("");
-      setApplyDiscount(false);
+      const initial = {
+        amount: balanceDue,
+        paymentDate: todayIso(),
+        reference: "",
+        notes: "",
+        applyDiscount: false,
+      };
+      setAmount(initial.amount);
+      setPaymentDate(initial.paymentDate);
+      setReference(initial.reference);
+      setNotes(initial.notes);
+      setApplyDiscount(initial.applyDiscount);
+      setAmountError("");
+      markSaved(initial);
+      resetConfirmation();
     }
-  }, [open, balanceDue]);
+  }, [open, balanceDue, markSaved, resetConfirmation]);
 
-  const discountedAmount = discountEligible
-    ? roundMoney(Math.max(0, balanceDue - discountInfo.amount), currency)
-    : balanceDue;
+  const reducedAmount = roundMoney(Math.max(0, balanceDue - discountInfo.amount), currency);
 
   const handleToggleDiscount = (checked: boolean) => {
     setApplyDiscount(checked);
-    setAmount(checked ? discountedAmount : balanceDue);
+    setAmount(checked ? reducedAmount : balanceDue);
   };
 
   const handleSubmit = async () => {
     if (!amount || amount <= 0) {
-      toast.error(t("record_payment.amount_error"));
+      setAmountError(t("record_payment.amount_error"));
       return;
     }
     setLoading(true);
     try {
-      await api.recordPayment(invoiceId, {
+      const res = await api.recordPayment(invoiceId, {
         amount,
         payment_date: paymentDate,
         method,
         reference: reference || undefined,
         notes: notes || undefined,
-        apply_cash_discount: applyDiscount ? true : undefined,
+        // Without the discount an offer is turned down, whatever the amount.
+        apply_cash_discount: applyDiscount || (offer ? false : undefined),
+        send_confirmation: confirmation.value,
       });
-      toast.success(t("record_payment.recorded"));
+      toastPayment(t("record_payment.recorded"), res.confirmation, t);
       onOpenChange(false);
       onSuccess();
     } catch (err: unknown) {
@@ -122,7 +154,7 @@ export function RecordPaymentDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <FormDialog open={open} onOpenChange={onOpenChange} dirty={dirty && !loading}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{t("record_payment.title")}</DialogTitle>
@@ -131,73 +163,56 @@ export function RecordPaymentDialog({
           <FormField
             label={t("record_payment.amount")}
             hint={t("record_payment.balance_due", { amount: formatCurrency(balanceDue, currency) })}
+            error={amountError || undefined}
           >
-            <NumberInput
+            <MoneyInput
+              currency={currency}
               value={amount}
               min={10 ** -moneyDecimals(currency)}
-              decimals={moneyDecimals(currency)}
-              onValueChange={setAmount}
+              live
+              onValueChange={(v) => {
+                setAmount(v);
+                if (v > 0) setAmountError("");
+                // Exactly what the invoice asked for: the customer takes the offer.
+                if (offer) setApplyDiscount(discountEligible && v === reducedAmount);
+              }}
             />
             {amount > balanceDue && (
-              <p className="text-xs text-amber-600 mt-1">{t("record_payment.exceeds_balance")}</p>
+              <p className="text-xs text-warning mt-1">{t("record_payment.exceeds_balance")}</p>
             )}
           </FormField>
           <FormField label={t("record_payment.payment_date")}>
-            <Input
-              type="date"
+            <DatePicker
               value={paymentDate}
-              onChange={(e) => {
-                const nextDate = e.target.value;
+              presets={["today", "yesterday"]}
+              onChange={(nextDate) => {
                 setPaymentDate(nextDate);
-                if (applyDiscount) {
-                  const stillEligible =
-                    discountInfo.available &&
-                    !!discountInfo.deadline &&
-                    nextDate <= discountInfo.deadline;
-                  setAmount(
-                    stillEligible
-                      ? roundMoney(Math.max(0, balanceDue - discountInfo.amount), currency)
-                      : balanceDue,
-                  );
-                }
+                // The amount is what came in, so it stays when only the day is too late.
+                if (offer) setApplyDiscount(eligibleOn(nextDate) && amount === reducedAmount);
+                else if (applyDiscount && !eligibleOn(nextDate)) handleToggleDiscount(false);
               }}
             />
           </FormField>
           {discountInfo.available && discountInfo.deadline && (
             <label className="flex items-center gap-2 text-sm cursor-pointer">
-              <input
-                type="checkbox"
+              <Checkbox
                 checked={applyDiscount}
                 disabled={!discountEligible}
-                onChange={(e) => handleToggleDiscount(e.target.checked)}
-                className="rounded"
+                onCheckedChange={handleToggleDiscount}
               />
               <span>
                 <span className="font-medium">{t("record_payment.apply_cash_discount")}</span>{" "}
                 <span className="text-xs text-muted-foreground">
                   {t("record_payment.cash_discount_detail", {
                     amount: formatCurrency(discountInfo.amount, currency),
-                    deadline: discountInfo.deadline,
+                    deadline: formatDate(discountInfo.deadline),
                   })}
                   {!discountEligible && ` · ${t("record_payment.cash_discount_expired")}`}
                 </span>
               </span>
             </label>
           )}
-          <FormField label={t("record_payment.method")}>
-            <select
-              value={method}
-              onChange={(e) => setMethod(e.target.value)}
-              className="form-select"
-            >
-              <option value="bank_transfer">{t("record_payment.method_bank")}</option>
-              <option value="cash">{t("record_payment.method_cash")}</option>
-              <option value="card">{t("record_payment.method_card")}</option>
-              <option value="check">{t("record_payment.method_check")}</option>
-              <option value="credit">{t("record_payment.method_credit")}</option>
-              <option value="other">{t("record_payment.method_other")}</option>
-            </select>
-          </FormField>
+          <PaymentMethodField value={method} onChange={setMethod} />
           <FormField label={t("record_payment.reference")}>
             <Input
               value={reference}
@@ -213,6 +228,13 @@ export function RecordPaymentDialog({
               placeholder={t("common.optional")}
             />
           </FormField>
+          {confirmation.offered && (
+            <ConfirmationCheckbox
+              recipients={recipients}
+              checked={confirmation.checked}
+              onChange={confirmation.setChecked}
+            />
+          )}
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={loading}>
@@ -224,6 +246,6 @@ export function RecordPaymentDialog({
           </Button>
         </DialogFooter>
       </DialogContent>
-    </Dialog>
+    </FormDialog>
   );
 }
