@@ -12,8 +12,8 @@ import {
 import { basename, dirname, join } from "node:path";
 import { getEnv } from "../utils/env";
 import { logger } from "../utils/logger";
-import { migrateBanking } from "./banking-migration";
 import { getDb } from "./connection";
+import { renumberForkLedger, runForkMigrations } from "./fork-migrations";
 
 interface Migration {
   version: number;
@@ -1147,19 +1147,8 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
-  { version: 33, name: "banking_and_invoice_deliveries", up: migrateBanking },
   {
-    version: 34,
-    name: "remove_contact_roles",
-    up: (db) => {
-      const columns = db.query("PRAGMA table_info(contacts)").all() as { name: string }[];
-      if (columns.some((column) => column.name === "role")) {
-        db.exec("ALTER TABLE contacts DROP COLUMN role");
-      }
-    },
-  },
-  {
-    version: 35,
+    version: 33,
     name: "builtin_template_versions",
     up: (db) => {
       // The SHA-256 of every HTML a boot has bundled for each built-in
@@ -1176,18 +1165,17 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 36,
+    version: 34,
     name: "vat_category_reduced_rate",
     up: (db) => {
       // The German 7 % preset was seeded with VAT category "AA", which is not
       // in the EN 16931 code list, so e-invoices with it failed validation
       // (BR-CL-17/18). A reduced rate is standard rated ("S") at 7 %.
-      if (!tableExists(db, "tax_definitions")) return;
       db.run("UPDATE tax_definitions SET category_code = 'S' WHERE category_code = 'AA'");
     },
   },
   {
-    version: 37,
+    version: 35,
     name: "invoice_service_date",
     up: (db) => {
       // The date of supply (Leistungsdatum, § 14 Abs. 4 Nr. 6 UStG), as ISO
@@ -1198,63 +1186,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 38,
-    name: "drop_einvoicing",
-    up: (db) => {
-      // E-invoicing (XRechnung/ZUGFeRD/PEPPOL/France) was removed. Drop the
-      // schema versions 18, 24 and 25 added, and its settings rows.
-      // Children first: einvoice_transmissions references einvoice_documents.
-      db.exec(`
-        DROP TABLE IF EXISTS einvoice_transmission_attempts;
-        DROP TABLE IF EXISTS einvoice_transmissions;
-        DROP TABLE IF EXISTS einvoice_webhook_events;
-        DROP TABLE IF EXISTS peppol_participants;
-        DROP TABLE IF EXISTS einvoice_inbox;
-        DROP TABLE IF EXISTS einvoice_documents;
-      `);
-      for (const column of [
-        "einvoice_format",
-        "leitweg_id",
-        "einvoice_receiver_id",
-        "einvoice_receiver_scheme",
-        "tax_number",
-        "peppol_checked_at",
-        "peppol_reachable",
-        "siren",
-        "siret",
-        "france_checked_at",
-        "france_reachable",
-      ]) {
-        dropColumnIfExists(db, "customers", column);
-      }
-      db.run(
-        `DELETE FROM settings WHERE key LIKE 'einvoice\\_%' ESCAPE '\\'
-           OR key LIKE 'peppol\\_%' ESCAPE '\\'
-           OR key LIKE 'france\\_%' ESCAPE '\\'
-           OR key IN ('company_peppol_id', 'company_peppol_scheme', 'default_xml_profile',
-                      'pdf_embed_xml', 'company_street', 'company_city',
-                      'company_postal_code', 'company_tax_number')`,
-      );
-    },
-  },
-  {
-    version: 39,
-    name: "recurring_service_period",
-    up: (db) => {
-      // Which service period each generated invoice states: none, the period
-      // before the run date (in arrears) or the one starting on it (in
-      // advance). Existing schedules keep stating none.
-      if (!tableExists(db, "recurring_invoices")) return;
-      addColumnIfMissing(
-        db,
-        "recurring_invoices",
-        "service_period_mode",
-        "TEXT NOT NULL DEFAULT 'none'",
-      );
-    },
-  },
-  {
-    version: 40,
+    version: 36,
     name: "user_session_version",
     up: (db) => {
       // Signed into every session JWT (`sv`). Bumping it on a password
@@ -1263,7 +1195,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 41,
+    version: 37,
     name: "hash_password_reset_tokens",
     up: (db) => {
       // Reset links are now looked up by the SHA-256 of their token, so a copy
@@ -1277,7 +1209,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 42,
+    version: 38,
     name: "reminder_rule_view_condition",
     up: (db) => {
       // A reminder rule can target only invoices the client has not opened
@@ -1287,7 +1219,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 43,
+    version: 39,
     name: "sepa_direct_debit",
     up: (db) => {
       // A saved method is a card or a SEPA Direct Debit mandate.
@@ -1315,7 +1247,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 44,
+    version: 40,
     name: "quote_service_date_and_tags",
     up: (db) => {
       // Quotes take the options invoices have, so converting one carries them
@@ -1343,7 +1275,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 45,
+    version: 41,
     name: "default_tax_from_rate",
     up: (db) => {
       // The default tax was two things: a typed rate in settings
@@ -1367,7 +1299,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 46,
+    version: 42,
     name: "date_format_settings_tokens",
     up: (db) => {
       // Onboarding saved date formats with lowercase tokens (dd/MM/yyyy),
@@ -1381,7 +1313,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 47,
+    version: 43,
     name: "customer_contact_person",
     up: (db) => {
       // Who to address at a customer that is a company. The name stays the
@@ -1390,7 +1322,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 48,
+    version: 44,
     name: "combined_taxes",
     up: (db) => {
       // A tax definition can combine others, such as Quebec's GST and QST: its
@@ -1438,7 +1370,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 49,
+    version: 45,
     name: "quarterly_schedules_to_monthly",
     up: (db) => {
       // The sample data had a schedule with the frequency "quarterly", which
@@ -1451,7 +1383,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 50,
+    version: 46,
     name: "invoice_recipients",
     up: (db) => {
       // A customer's other addresses (its departments), and the ones an invoice
@@ -1462,7 +1394,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 51,
+    version: 47,
     name: "automatic_statements",
     up: (db) => {
       // Statements that go out on a schedule: a customer can be left out of it,
@@ -1495,7 +1427,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 52,
+    version: 48,
     name: "payment_confirmations",
     up: (db) => {
       // The email that tells a customer a payment arrived. Its row is written
@@ -1517,7 +1449,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 53,
+    version: 49,
     name: "quote_reminders",
     up: (db) => {
       // When a quote last went to the customer, and the To and CC addresses of
@@ -1554,7 +1486,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 54,
+    version: 50,
     name: "write_offs_and_disputes",
     up: (db) => {
       // What the business gave up on: "small_difference" settles the invoice,
@@ -1570,7 +1502,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 55,
+    version: 51,
     name: "invoice_files",
     up: (db) => {
       // The files of an invoice, in the database like the expense receipts.
@@ -1602,7 +1534,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 56,
+    version: 52,
     name: "two_factor",
     up: (db) => {
       // Codes from an authenticator app (services/two-factor.service.ts). The
@@ -1639,7 +1571,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 57,
+    version: 53,
     name: "search_index_only_on_text_changes",
     up: (db) => {
       // Finding a row's old entry reads the whole search index, and every
@@ -1664,7 +1596,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 58,
+    version: 54,
     name: "credit_note_refunds",
     up: (db) => {
       // What went back to the customer for a credit note, in its currency, and
@@ -1810,7 +1742,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 59,
+    version: 55,
     name: "user_language",
     up: (db) => {
       // The language a user picked for the app, so it follows them to another
@@ -1819,7 +1751,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 60,
+    version: 56,
     name: "customer_invoice_number_start",
     up: (db) => {
       // Where a customer's own invoice sequence goes on, stored as the number
@@ -1829,7 +1761,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 61,
+    version: 57,
     name: "late_fee_lines",
     up: (db) => {
       // Marks the lines that late fees added, so a copy of the invoice leaves
@@ -1848,7 +1780,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 62,
+    version: 58,
     name: "invoice_tax_rounding",
     up: (db) => {
       // How the invoice's tax was rounded: 'line' for every invoice from before
@@ -1858,7 +1790,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 63,
+    version: 59,
     name: "language_of_issued_documents",
     up: (db) => {
       // The language a document went out in, so it stays the same when the
@@ -1910,7 +1842,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 64,
+    version: 60,
     name: "recurring_copies_cash_discount",
     up: (db) => {
       // Until now a schedule left out the early-payment discount of the invoice
@@ -1926,7 +1858,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 65,
+    version: 61,
     name: "early_payment_discount_offer",
     up: (db) => {
       // The early-payment discount an invoice offers its customer, stored when
@@ -1939,7 +1871,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 66,
+    version: 62,
     name: "line_kinds",
     up: (db) => {
       // What a line is (see line-kinds.ts). Every line so far is an item. The
@@ -1950,7 +1882,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 67,
+    version: 63,
     name: "markdown_in_documents",
     up: (db) => {
       // Whether the texts of a document are read as Markdown. It takes the
@@ -1983,7 +1915,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 68,
+    version: 64,
     name: "custom_fields",
     up: (db) => {
       // Fields of the business's own on customers, documents and lines. A record
@@ -2040,7 +1972,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 69,
+    version: 65,
     name: "webhook_signatures_and_retries",
     up: (db) => {
       // What signs a webhook's deliveries. Each one from before gets its own,
@@ -2062,7 +1994,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 70,
+    version: 66,
     name: "optional_quote_lines",
     up: (db) => {
       // An option the customer can take, and whether they took it. No line is
@@ -2072,14 +2004,14 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 71,
+    version: 67,
     name: "late_fees_by_the_hour",
     // Nothing to change. Its applied_at is the moment from which on the
     // scheduler adds late fees (late-fee.service.ts).
     up: () => {},
   },
   {
-    version: 72,
+    version: 68,
     name: "refund_method",
     up: (db) => {
       // How the money for a credit note went back. NULL where nobody was asked.
@@ -2087,7 +2019,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 73,
+    version: 69,
     name: "invoice_link_taken_back",
     up: (db) => {
       // When the business took the public link back. The customer portal opens
@@ -2103,7 +2035,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 74,
+    version: 70,
     name: "recurring_expenses",
     up: (db) => {
       // What an expense has, except what belongs to one day only: its date, the
@@ -2147,7 +2079,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 75,
+    version: 71,
     name: "expense_mileage",
     up: (db) => {
       // An expense with a distance is a mileage one: its amount is the distance
@@ -2158,7 +2090,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 76,
+    version: 72,
     name: "payment_cash_discount",
     up: (db) => {
       // The early-payment discount a payment took, so that it has a day of its
@@ -2174,7 +2106,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 77,
+    version: 73,
     name: "french_notes",
     up: (db) => {
       // What an invoice of a business in France says, stored when it is issued
@@ -2184,7 +2116,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 78,
+    version: 74,
     name: "payment_groups",
     up: (db) => {
       // One payment that covers several invoices is saved as one row per invoice,
@@ -2196,7 +2128,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 79,
+    version: 75,
     name: "card_fees",
     up: (db) => {
       // The card fee a customer paid on top of a payment, which is no part of
@@ -2206,7 +2138,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 80,
+    version: 76,
     name: "recurring_run_day",
     up: (db) => {
       // The day of the month a schedule started on, which next_run_date loses
@@ -2219,7 +2151,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 81,
+    version: 77,
     name: "proforma_invoices",
     up: (db) => {
       // A pro forma invoice asks for payment before there is an invoice. It is
@@ -2238,7 +2170,7 @@ export const MIGRATIONS: Migration[] = [
     },
   },
   {
-    version: 82,
+    version: 78,
     name: "user_switches_zero_or_one",
     up: (db) => {
       // is_admin and is_active took any number from 0 to 1. Signing in counted
@@ -2285,15 +2217,6 @@ function addColumnIfMissing(db: Database, table: string, column: string, ddl: st
   }
 }
 
-function dropColumnIfExists(db: Database, table: string, column: string): void {
-  const has = db
-    .query(`SELECT COUNT(*) as cnt FROM pragma_table_info(?) WHERE name = ?`)
-    .get(table, column) as { cnt: number };
-  if (has.cnt) {
-    db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
-  }
-}
-
 function tableExists(db: Database, name: string): boolean {
   const row = db
     .query("SELECT name FROM sqlite_master WHERE type='table' AND name = ?")
@@ -2304,7 +2227,7 @@ function tableExists(db: Database, name: string): boolean {
 // Existing pre-versioning DBs already have all current columns; we mark every
 // known migration as applied so future boots only run new versions.
 function backfillExistingDb(db: Database): void {
-  for (const m of MIGRATIONS.filter((m) => m.version <= 32)) {
+  for (const m of MIGRATIONS) {
     db.run(`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`, [
       m.version,
       m.name,
@@ -2378,7 +2301,16 @@ export function setMigrationBackupsEnabled(enabled: boolean): void {
   migrationBackupsEnabled = enabled;
 }
 
+// Fork: the fork's own migrations have a list and a table of their own (see
+// fork-migrations.ts), so the list above stays upstream's, number for number.
 export function runMigrations(): void {
+  const db = getDb();
+  renumberForkLedger(db, MIGRATIONS);
+  runUpstreamMigrations();
+  runForkMigrations(db);
+}
+
+function runUpstreamMigrations(): void {
   const db = getDb();
 
   db.exec(`
@@ -2401,13 +2333,10 @@ export function runMigrations(): void {
       { version: LATEST_MIGRATION_VERSION },
       "Schema migrations backfilled (existing DB)",
     );
+    return;
   }
 
-  const currentVersion =
-    appliedRow.cnt === 0 && tableExists(db, "customers")
-      ? ((db.query("SELECT MAX(version) AS v FROM schema_migrations").get() as { v: number | null })
-          .v ?? 0)
-      : (appliedRow.v ?? 0);
+  const currentVersion = appliedRow.v ?? 0;
   const pending = MIGRATIONS.filter((m) => m.version > currentVersion);
 
   if (pending.length === 0) {

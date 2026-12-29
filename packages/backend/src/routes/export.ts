@@ -410,6 +410,7 @@ const WIPE_KEEP = new Set([
   "user_two_factor",
   "user_recovery_codes",
   "schema_migrations",
+  "fork_migrations",
   "plugin_schema_migrations",
   "builtin_template_versions",
 ]);
