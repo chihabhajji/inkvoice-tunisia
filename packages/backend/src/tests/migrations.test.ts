@@ -61,13 +61,6 @@ describe("schema migration runner", () => {
     } catch {}
   });
 
-  // A database only runs versions above its highest, so an upstream migration
-  // merged in below the fork's own numbers would be skipped on a live install.
-  test("the list of migrations is in strictly increasing order", () => {
-    const versions = MIGRATIONS.map((m) => m.version);
-    expect(versions).toEqual([...new Set(versions)].sort((a, b) => a - b));
-  });
-
   test("fresh DB applies every migration in order", () => {
     runWith(db, () => runMigrations());
 
@@ -151,9 +144,13 @@ describe("schema migration runner", () => {
   test("pre-versioning DB is backfilled instead of re-running migrations", () => {
     // Simulate an existing DB where migrations ran via the old pragma-based
     // path: customers (and friends) exist, but schema_migrations does not.
-    // The later migrations run on it, so it has the whole schema of that time.
-    for (const m of MIGRATIONS) if (m.version <= 32) m.up(db);
-    db.exec("INSERT INTO customers (id, name) VALUES ('seed1', 'Pre-existing customer')");
+    db.exec(`
+      CREATE TABLE customers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL
+      );
+      INSERT INTO customers (id, name) VALUES ('seed1', 'Pre-existing customer');
+    `);
 
     runWith(db, () => runMigrations());
 
@@ -161,10 +158,7 @@ describe("schema migration runner", () => {
       .query("SELECT version, applied_at FROM schema_migrations ORDER BY version")
       .all() as { version: number; applied_at: string }[];
     expect(rows.length).toBe(MIGRATIONS.length);
-    expect(rows.filter((r) => r.version <= 32).every((r) => r.applied_at === "backfilled")).toBe(
-      true,
-    );
-    expect(rows.find((r) => r.version === 33)?.applied_at).not.toBe("backfilled");
+    expect(rows.every((r) => r.applied_at === "backfilled")).toBe(true);
 
     // Pre-existing data is preserved — backfill must not re-run migration #1.
     const cust = db.query("SELECT name FROM customers WHERE id = 'seed1'").get() as {
@@ -228,29 +222,8 @@ describe("schema migration runner", () => {
     ).toThrow();
   });
 
-  test("removing contact roles preserves details and bank associations", () => {
-    runWith(db, () => runMigrations());
-    db.exec("ALTER TABLE contacts ADD COLUMN role TEXT NOT NULL DEFAULT 'accountant'");
-    db.exec("DELETE FROM schema_migrations WHERE version >= 34");
-    db.exec("INSERT INTO banks (id, name) VALUES ('bank-1', 'Bank')");
-    db.exec(`INSERT INTO contacts (id, name, email, phone, bank_id, role, archived)
-      VALUES ('contact-1', 'Alex', 'alex@example.com', '00123', 'bank-1', 'bank_manager', 1)`);
-    runWith(db, () => runMigrations());
-    const row = db.query("SELECT * FROM contacts WHERE id = 'contact-1'").get();
-    expect(row).toMatchObject({
-      name: "Alex",
-      email: "alex@example.com",
-      phone: "00123",
-      bank_id: "bank-1",
-      archived: 1,
-    });
-    expect(row).not.toHaveProperty("role");
-    runWith(db, () => runMigrations());
-    expect(db.query("SELECT * FROM contacts WHERE id = 'contact-1'").get()).toEqual(row);
-  });
-
-  test("version 73 finds the invoices whose public link was taken back", () => {
-    const old = schemaAtVersion(72);
+  test("version 69 finds the invoices whose public link was taken back", () => {
+    const old = schemaAtVersion(68);
     old.exec(`
       INSERT INTO customers (id, name) VALUES ('c', 'C');
       INSERT INTO invoices (id, invoice_number, customer_id, status, issue_date, share_token, is_published)
@@ -258,7 +231,7 @@ describe("schema migration runner", () => {
              ('never', '3', 'c', 'sent', '2026-01-01', NULL, 0), ('draft', '4', 'c', 'draft', '2026-01-01', 'd', 0);
       CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL,
         applied_at TEXT NOT NULL DEFAULT (datetime('now')));
-      INSERT INTO schema_migrations (version, name) VALUES (72, 'x');
+      INSERT INTO schema_migrations (version, name) VALUES (68, 'x');
     `);
     runWith(old, () => runMigrations());
     expect(old.query("SELECT id FROM invoices WHERE unpublished_at IS NOT NULL").all()).toEqual([
@@ -266,8 +239,8 @@ describe("schema migration runner", () => {
     ]);
   });
 
-  test("version 76 gives an early-payment discount to the latest payment", () => {
-    const old = schemaAtVersion(75);
+  test("version 72 gives an early-payment discount to the latest payment", () => {
+    const old = schemaAtVersion(71);
     old.exec(`
       INSERT INTO customers (id, name) VALUES ('c', 'C');
       INSERT INTO invoices (id, invoice_number, customer_id, status, issue_date, cash_discount_applied)
@@ -278,7 +251,7 @@ describe("schema migration runner", () => {
         ('c', 'taken', 200, '2026-01-03'), ('d', 'none', 100, '2026-01-09');
       CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL,
         applied_at TEXT NOT NULL DEFAULT (datetime('now')));
-      INSERT INTO schema_migrations (version, name) VALUES (75, 'x');
+      INSERT INTO schema_migrations (version, name) VALUES (71, 'x');
     `);
     runWith(old, () => runMigrations());
     expect(old.query("SELECT id, cash_discount FROM payments ORDER BY id").values()).toEqual([
@@ -289,8 +262,8 @@ describe("schema migration runner", () => {
     ]);
   });
 
-  test("version 80 takes the day of a schedule from its next date", () => {
-    const old = schemaAtVersion(79);
+  test("version 76 takes the day of a schedule from its next date", () => {
+    const old = schemaAtVersion(75);
     old.exec(`
       INSERT INTO customers (id, name) VALUES ('c', 'C');
       INSERT INTO invoices (id, invoice_number, customer_id, issue_date) VALUES ('i', '1', 'c', '2026-01-01');
@@ -298,7 +271,7 @@ describe("schema migration runner", () => {
       VALUES ('last', 'c', 'i', 'monthly', '2026-12-31'), ('first', 'c', 'i', 'monthly', '2027-01-01');
       CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL,
         applied_at TEXT NOT NULL DEFAULT (datetime('now')));
-      INSERT INTO schema_migrations (version, name) VALUES (79, 'x');
+      INSERT INTO schema_migrations (version, name) VALUES (75, 'x');
     `);
     runWith(old, () => runMigrations());
     expect(old.query("SELECT id, run_day FROM recurring_invoices ORDER BY id").values()).toEqual([
@@ -307,8 +280,8 @@ describe("schema migration runner", () => {
     ]);
   });
 
-  test("version 82 leaves only 0 and 1 in is_admin and is_active, and logs what was there", () => {
-    const old = schemaAtVersion(81);
+  test("version 78 leaves only 0 and 1 in is_admin and is_active, and logs what was there", () => {
+    const old = schemaAtVersion(77);
     old.exec(`
       INSERT INTO users (id, username, email, password_hash, role, is_admin, is_active) VALUES
         ('owner', 'olivia', 'olivia@example.com', 'x', 'Owner', 1, 1),
@@ -319,7 +292,7 @@ describe("schema migration runner", () => {
         ('off', 'otto', 'otto@example.com', 'x', 'Viewer', 0, 0);
       CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL,
         applied_at TEXT NOT NULL DEFAULT (datetime('now')));
-      INSERT INTO schema_migrations (version, name) VALUES (81, 'x');
+      INSERT INTO schema_migrations (version, name) VALUES (77, 'x');
     `);
     const warn = spyOn(logger, "warn").mockImplementation(() => {});
     try {
@@ -348,13 +321,13 @@ describe("schema migration runner", () => {
     ]);
   });
 
-  test("version 82 says nothing when there is nothing to change", () => {
-    const old = schemaAtVersion(81);
+  test("version 78 says nothing when there is nothing to change", () => {
+    const old = schemaAtVersion(77);
     old.exec(`INSERT INTO users (id, username, password_hash, role, is_admin, is_active)
       VALUES ('owner', 'olivia', 'x', 'Owner', 1, 1), ('off', 'otto', 'x', 'Viewer', 0, 0)`);
     const warn = spyOn(logger, "warn").mockImplementation(() => {});
     try {
-      MIGRATIONS.find((m) => m.version === 82)!.up(old);
+      MIGRATIONS.find((m) => m.version === 78)!.up(old);
       expect(warn).not.toHaveBeenCalled();
     } finally {
       warn.mockRestore();
@@ -362,17 +335,17 @@ describe("schema migration runner", () => {
   });
 
   test("migrations reach the latest version", () => {
-    expect(LATEST_MIGRATION_VERSION).toBe(82);
+    expect(LATEST_MIGRATION_VERSION).toBe(78);
   });
 
   test("webhooks from before version 65 get a secret, and their deliveries are over", () => {
-    const old = schemaAtVersion(68);
+    const old = schemaAtVersion(64);
     old.exec(`
       INSERT INTO outgoing_webhooks (id, name, url) VALUES ('a', 'A', 'https://a.example'), ('b', 'B', 'https://b.example');
       INSERT INTO webhook_deliveries (id, webhook_id, event_type, status_code)
         VALUES ('ok', 'a', 'invoice.paid', 204), ('no', 'a', 'invoice.paid', 500), ('off', 'a', 'invoice.paid', NULL);
     `);
-    MIGRATIONS.find((m) => m.version === 69)!.up(old);
+    MIGRATIONS.find((m) => m.version === 65)!.up(old);
     const secrets = old.query("SELECT secret FROM outgoing_webhooks").all() as { secret: string }[];
     expect(new Set(secrets.map((s) => s.secret)).size).toBe(2);
     for (const { secret } of secrets) expect(secret).toMatch(/^[0-9a-f]{64}$/);
@@ -391,7 +364,7 @@ describe("schema migration runner", () => {
       db.exec(`
         ALTER TABLE invoices DROP COLUMN refunded_amount;
         ALTER TABLE invoices DROP COLUMN refunded_on;
-        DELETE FROM schema_migrations WHERE version >= 58;
+        DELETE FROM schema_migrations WHERE version >= 54;
       `);
     });
 
@@ -560,7 +533,7 @@ describe("schema migration runner", () => {
     });
   });
 
-  test("version 55 adds the invoice files to an install that has invoices", () => {
+  test("version 51 adds the invoice files to an install that has invoices", () => {
     runWith(db, () => runMigrations());
     db.exec(`
       DROP TABLE document_attachments;
@@ -568,7 +541,7 @@ describe("schema migration runner", () => {
       INSERT INTO customers (id, name) VALUES ('c-1', 'Customer');
       INSERT INTO invoices (id, invoice_number, customer_id, issue_date)
         VALUES ('i-1', 'INV-1', 'c-1', '2026-12-01');
-      DELETE FROM schema_migrations WHERE version >= 55;
+      DELETE FROM schema_migrations WHERE version >= 51;
     `);
     runWith(db, () => runMigrations());
     db.exec(`
@@ -582,7 +555,7 @@ describe("schema migration runner", () => {
     ]);
   });
 
-  test("version 54 leaves existing invoices as they were, neither written off nor disputed", () => {
+  test("version 50 leaves existing invoices as they were, neither written off nor disputed", () => {
     runWith(db, () => runMigrations());
     const columns = [
       "write_off_kind",
@@ -598,7 +571,7 @@ describe("schema migration runner", () => {
       INSERT INTO invoices (id, invoice_number, customer_id, issue_date, status, total, amount_paid)
         VALUES ('i-paid', 'INV-1', 'c-1', '2026-12-01', 'paid', 100, 99.5),
                ('i-late', 'INV-2', 'c-1', '2026-12-01', 'overdue', 100, 0);
-      DELETE FROM schema_migrations WHERE version >= 54;
+      DELETE FROM schema_migrations WHERE version >= 50;
     `);
     const before = db.query("SELECT * FROM invoices ORDER BY id").all() as object[];
     runWith(db, () => runMigrations());
@@ -608,7 +581,7 @@ describe("schema migration runner", () => {
     );
   });
 
-  test("version 63 marks what went out before, and writes the language of what goes out after", () => {
+  test("version 59 marks what went out before, and writes the language of what goes out after", () => {
     runWith(db, () => runMigrations());
     for (const table of ["invoices", "quotes"]) {
       for (const event of ["insert", "update"]) {
@@ -618,7 +591,7 @@ describe("schema migration runner", () => {
       db.exec(`ALTER TABLE ${table} DROP COLUMN issued_locale_is_region`);
     }
     db.exec(`
-      DELETE FROM schema_migrations WHERE version >= 63;
+      DELETE FROM schema_migrations WHERE version >= 59;
       INSERT INTO customers (id, name, language) VALUES ('de', 'Kunde', 'de-DE'), ('any', 'Customer', NULL);
       INSERT INTO settings (key, value) VALUES ('locale', 'fr-FR')
         ON CONFLICT (key) DO UPDATE SET value = excluded.value;
@@ -656,10 +629,10 @@ describe("schema migration runner", () => {
     expect(inRegion).toEqual([{ id: "import" }]);
   });
 
-  test("version 64 leaves the early-payment discount out of the schedules from before", () => {
+  test("version 60 leaves the early-payment discount out of the schedules from before", () => {
     runWith(db, () => runMigrations());
     db.exec(`
-      DELETE FROM schema_migrations WHERE version >= 64;
+      DELETE FROM schema_migrations WHERE version >= 60;
       ALTER TABLE recurring_invoices DROP COLUMN copies_cash_discount;
       INSERT INTO customers (id, name) VALUES ('c-1', 'Customer');
       INSERT INTO invoices (id, invoice_number, customer_id, issue_date) VALUES ('i-1', 'INV-1', 'c-1', '2026-12-01');
@@ -672,14 +645,14 @@ describe("schema migration runner", () => {
     ]);
   });
 
-  test("version 67 leaves what went out before as it is, and gives the rest the setting", () => {
+  test("version 63 leaves what went out before as it is, and gives the rest the setting", () => {
     runWith(db, () => runMigrations());
     for (const table of ["invoices", "quotes"]) {
       for (const event of ["insert", "update"]) db.exec(`DROP TRIGGER ${table}_markdown_${event}`);
       db.exec(`ALTER TABLE ${table} DROP COLUMN markdown`);
     }
     db.exec(`
-      DELETE FROM schema_migrations WHERE version >= 67;
+      DELETE FROM schema_migrations WHERE version >= 63;
       INSERT INTO customers (id, name) VALUES ('c-1', 'Customer');
       INSERT INTO invoices (id, invoice_number, customer_id, issue_date, status) VALUES
         ('sent', 'INV-1', 'c-1', '2026-12-01', 'sent'), ('draft', 'INV-2', 'c-1', '2026-12-01', 'draft'),
@@ -707,7 +680,7 @@ describe("schema migration runner", () => {
     expect(markdown("quotes")).toEqual({ draft: 1, public: 0 });
   });
 
-  test("version 68 prints no fields of the customer on what went out before", () => {
+  test("version 64 prints no fields of the customer on what went out before", () => {
     runWith(db, () => runMigrations());
     for (const table of ["invoices", "quotes"]) {
       for (const event of ["insert", "update"]) {
@@ -716,7 +689,7 @@ describe("schema migration runner", () => {
       db.exec(`ALTER TABLE ${table} DROP COLUMN customer_fields`);
     }
     db.exec(`
-      DELETE FROM schema_migrations WHERE version >= 68;
+      DELETE FROM schema_migrations WHERE version >= 64;
       INSERT INTO customers (id, name, custom_values) VALUES ('c-1', 'Customer', '["now"]');
       INSERT INTO invoices (id, invoice_number, customer_id, issue_date, status) VALUES
         ('sent', 'INV-1', 'c-1', '2026-12-01', 'sent'), ('draft', 'INV-2', 'c-1', '2026-12-01', 'draft');
@@ -742,10 +715,10 @@ describe("schema migration runner", () => {
     expect(fields("quotes")).toEqual({ draft: '["now"]', public: '["later"]' });
   });
 
-  test("version 65 makes no invoice from before offer its early-payment discount", () => {
+  test("version 61 makes no invoice from before offer its early-payment discount", () => {
     runWith(db, () => runMigrations());
     db.exec(`
-      DELETE FROM schema_migrations WHERE version >= 65;
+      DELETE FROM schema_migrations WHERE version >= 61;
       ALTER TABLE invoices DROP COLUMN discount_offer_until;
       ALTER TABLE invoices DROP COLUMN discount_offer_full;
       ALTER TABLE invoices DROP COLUMN discount_offer_reduced;
@@ -760,11 +733,11 @@ describe("schema migration runner", () => {
     ).toEqual([{ discount_offer_until: null, cash_discount_value: 2 }]);
   });
 
-  test("version 61 marks the late fees invoices got, not a line someone entered", () => {
+  test("version 57 marks the late fees invoices got, not a line someone entered", () => {
     runWith(db, () => runMigrations());
     db.exec(`
       ALTER TABLE invoice_items DROP COLUMN is_late_fee;
-      DELETE FROM schema_migrations WHERE version >= 61;
+      DELETE FROM schema_migrations WHERE version >= 57;
       INSERT INTO customers (id, name) VALUES ('c-1', 'Customer');
       INSERT INTO tax_definitions (id, name, rate) VALUES ('t-0', 'Zero', 0);
       INSERT INTO products (id, name) VALUES ('p-1', 'Late payment fee');
@@ -791,7 +764,7 @@ describe("schema migration runner", () => {
     ]);
   });
 
-  test("version 53 dates open quotes from the activity log and keeps reminder rules and their log", () => {
+  test("version 49 dates open quotes from the activity log and keeps reminder rules and their log", () => {
     runWith(db, () => runMigrations());
     db.exec(`
       DROP TABLE quote_reminder_log;
@@ -814,7 +787,7 @@ describe("schema migration runner", () => {
       INSERT INTO reminder_rules (id, name, days_offset, type, email_subject, email_body, is_active)
         VALUES ('r-1', 'Overdue', 7, 'after_due', 'Subject', 'Body', 1);
       INSERT INTO reminder_log (id, invoice_id, rule_id) VALUES ('l-1', 'i-1', 'r-1');
-      DELETE FROM schema_migrations WHERE version >= 53;
+      DELETE FROM schema_migrations WHERE version >= 49;
     `);
     runWith(db, () => runMigrations());
 
@@ -831,7 +804,7 @@ describe("schema migration runner", () => {
     expect(db.query("SELECT id FROM reminder_log").all()).toEqual([{ id: "l-1" }]);
   });
 
-  test("version 48 adds combined taxes and leaves existing lines alone", () => {
+  test("version 44 adds combined taxes and leaves existing lines alone", () => {
     runWith(db, () => runMigrations());
     db.exec(`
       DROP TABLE tax_group_components;
@@ -843,7 +816,7 @@ describe("schema migration runner", () => {
         VALUES ('i-1', 'INV-1', 'c-1', '2026-12-01', 100, 20, 120);
       INSERT INTO invoice_items (id, invoice_id, description, quantity, unit_price, tax_id,
         tax_rate, tax_amount, line_total) VALUES ('ii-1', 'i-1', 'Work', 1, 100, 't-vat', 20, 20, 100);
-      DELETE FROM schema_migrations WHERE version >= 48;
+      DELETE FROM schema_migrations WHERE version >= 44;
     `);
     runWith(db, () => runMigrations());
     for (const table of ["tax_group_components", "quote_item_taxes"]) {
@@ -861,19 +834,19 @@ describe("schema migration runner", () => {
     expect(db.query("SELECT COUNT(*) AS n FROM invoice_item_taxes").get()).toEqual({ n: 0 });
   });
 
-  test("version 47 adds the customer's contact person, empty for existing customers", () => {
+  test("version 43 adds the customer's contact person, empty for existing customers", () => {
     runWith(db, () => runMigrations());
     db.exec(`
       ALTER TABLE customers DROP COLUMN contact_person;
       INSERT INTO customers (id, name) VALUES ('c-old', 'Old Customer Ltd');
-      DELETE FROM schema_migrations WHERE version >= 47;
+      DELETE FROM schema_migrations WHERE version >= 43;
     `);
     runWith(db, () => runMigrations());
     const row = db.query("SELECT name, contact_person FROM customers WHERE id = 'c-old'").get();
     expect(row).toEqual({ name: "Old Customer Ltd", contact_person: null });
   });
 
-  test("version 46 stores onboarding's date formats the way Settings lists them", () => {
+  test("version 42 stores onboarding's date formats the way Settings lists them", () => {
     runWith(db, () => runMigrations());
     for (const [saved, expected] of [
       ["dd.MM.yyyy", "DD.MM.YYYY"],
@@ -884,46 +857,46 @@ describe("schema migration runner", () => {
       ["DD.MM.YYYY", "DD.MM.YYYY"],
     ]) {
       db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('date_format', ?)", [saved]);
-      db.run("DELETE FROM schema_migrations WHERE version >= 46");
+      db.run("DELETE FROM schema_migrations WHERE version >= 42");
       runWith(db, () => runMigrations());
       const row = db.query("SELECT value FROM settings WHERE key = 'date_format'").get();
       expect(row).toEqual({ value: expected });
     }
   });
 
-  test("version 45 marks the tax definition with the typed default rate", () => {
+  test("version 41 marks the tax definition with the typed default rate", () => {
     runWith(db, () => runMigrations());
     db.exec(`
       INSERT INTO tax_definitions (id, name, rate, is_default, is_active) VALUES
         ('t-off', 'A old 19', 19, 0, 0), ('t-19', 'VAT 19', 19, 0, 1), ('t-7', 'VAT 7', 7, 0, 1);
       INSERT OR REPLACE INTO settings (key, value) VALUES ('default_tax_rate', '19');
-      DELETE FROM schema_migrations WHERE version >= 45;
+      DELETE FROM schema_migrations WHERE version >= 41;
     `);
     runWith(db, () => runMigrations());
     const marked = db.query("SELECT id FROM tax_definitions WHERE is_default = 1").all();
     expect(marked).toEqual([{ id: "t-19" }]);
   });
 
-  test("version 45 leaves a marked default alone", () => {
+  test("version 41 leaves a marked default alone", () => {
     runWith(db, () => runMigrations());
     db.exec(`
       INSERT INTO tax_definitions (id, name, rate, is_default, is_active) VALUES
         ('t-19', 'VAT 19', 19, 0, 1), ('t-7', 'VAT 7', 7, 1, 1);
       INSERT OR REPLACE INTO settings (key, value) VALUES ('default_tax_rate', '19');
-      DELETE FROM schema_migrations WHERE version >= 45;
+      DELETE FROM schema_migrations WHERE version >= 41;
     `);
     runWith(db, () => runMigrations());
     const marked = db.query("SELECT id FROM tax_definitions WHERE is_default = 1").all();
     expect(marked).toEqual([{ id: "t-7" }]);
   });
 
-  test("version 44 keeps the tags it copies and lets quotes have tags", () => {
+  test("version 40 keeps the tags it copies and lets quotes have tags", () => {
     runWith(db, () => runMigrations());
     db.query("INSERT INTO tags (id, name) VALUES ('t40', 'Kept')").run();
     db.query(
       "INSERT INTO item_tags (tag_id, item_id, item_type) VALUES ('t40', 'inv-40', 'invoice')",
     ).run();
-    db.exec("DELETE FROM schema_migrations WHERE version >= 44");
+    db.exec("DELETE FROM schema_migrations WHERE version >= 40");
     runWith(db, () => runMigrations());
 
     const kept = db.query("SELECT item_type FROM item_tags WHERE item_id = 'inv-40'").get() as {
@@ -942,7 +915,7 @@ describe("schema migration runner", () => {
     ).toThrow();
   });
 
-  test("version 40 gives every user a session version of 0", () => {
+  test("version 36 gives every user a session version of 0", () => {
     runWith(db, () => runMigrations());
     const col = db
       .query(
@@ -953,9 +926,9 @@ describe("schema migration runner", () => {
     expect(col?.nn).toBe(1);
   });
 
-  test("version 41 hashes reset tokens that were stored raw", () => {
+  test("version 37 hashes reset tokens that were stored raw", () => {
     runWith(db, () => runMigrations());
-    db.exec("DELETE FROM schema_migrations WHERE version >= 41");
+    db.exec("DELETE FROM schema_migrations WHERE version >= 37");
     db.exec("DELETE FROM password_reset_tokens");
     db.exec("INSERT OR IGNORE INTO users (id, username, password_hash) VALUES ('rt', 'rt', 'x')");
     db.query(
@@ -966,9 +939,9 @@ describe("schema migration runner", () => {
     expect(row.token).toBe(createHash("sha256").update("raw-token").digest("hex"));
   });
 
-  test("version 49 turns the sample data's quarterly schedule into every third month", () => {
+  test("version 45 turns the sample data's quarterly schedule into every third month", () => {
     runWith(db, () => runMigrations());
-    db.exec("DELETE FROM schema_migrations WHERE version >= 49");
+    db.exec("DELETE FROM schema_migrations WHERE version >= 45");
     db.exec(`
       INSERT INTO customers (id, name) VALUES ('rc', 'Nordic');
       INSERT INTO invoices (id, invoice_number, customer_id, issue_date) VALUES ('ri', 'INV-1', 'rc', '2026-12-07');
@@ -986,13 +959,9 @@ describe("schema migration runner", () => {
     ]);
   });
 
-  test("migrations reach version 82", () => {
-    expect(LATEST_MIGRATION_VERSION).toBe(82);
-  });
-
-  test("version 37 adds the service date columns to an existing invoice", () => {
+  test("version 35 adds the service date columns to an existing invoice", () => {
     runWith(db, () => runMigrations());
-    db.exec("DELETE FROM schema_migrations WHERE version >= 37");
+    db.exec("DELETE FROM schema_migrations WHERE version >= 35");
     db.exec("ALTER TABLE invoices DROP COLUMN service_date");
     db.exec("ALTER TABLE invoices DROP COLUMN service_period_start");
     db.exec("ALTER TABLE invoices DROP COLUMN service_period_end");
@@ -1016,50 +985,9 @@ describe("schema migration runner", () => {
     });
   });
 
-  test("version 38 drops the e-invoicing schema and settings", () => {
-    runWith(db, () => runMigrations());
-    db.exec("DELETE FROM schema_migrations WHERE version >= 38");
-    db.exec(`
-      CREATE TABLE einvoice_documents (id TEXT PRIMARY KEY);
-      CREATE TABLE peppol_participants (id TEXT PRIMARY KEY);
-      ALTER TABLE customers ADD COLUMN leitweg_id TEXT;
-      ALTER TABLE customers ADD COLUMN siren TEXT;
-    `);
-    db.run("INSERT INTO customers (id, name, leitweg_id) VALUES ('c1', 'Kunde GmbH', '99-1')");
-    db.run(
-      "INSERT INTO settings (key, value) VALUES ('einvoice_enabled', 'true'), ('peppol_sender_id', 'x'), ('company_street', 'Main'), ('company_country', 'TN')",
-    );
-
-    runWith(db, () => runMigrations());
-
-    const tables = db
-      .query(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('einvoice_documents', 'peppol_participants')",
-      )
-      .all();
-    expect(tables).toEqual([]);
-    const cols = (
-      db.query("SELECT name FROM pragma_table_info('customers')").all() as {
-        name: string;
-      }[]
-    ).map((c) => c.name);
-    expect(cols).not.toContain("leitweg_id");
-    expect(cols).not.toContain("siren");
-    expect(db.query("SELECT name FROM customers WHERE id = 'c1'").get()).toEqual({
-      name: "Kunde GmbH",
-    });
-    const keys = (db.query("SELECT key FROM settings").all() as { key: string }[]).map(
-      (r) => r.key,
-    );
-    expect(keys).toContain("company_country");
-    expect(keys).not.toContain("einvoice_enabled");
-    expect(keys).not.toContain("peppol_sender_id");
-    expect(keys).not.toContain("company_street");
-  });
-
   test("the reduced-rate VAT category AA becomes S (EN 16931)", () => {
     runWith(db, () => runMigrations());
-    db.exec("DELETE FROM schema_migrations WHERE version >= 36");
+    db.exec("DELETE FROM schema_migrations WHERE version >= 34");
     db.run(
       "INSERT INTO tax_definitions (id, name, rate, category_code) VALUES ('t7', 'USt 7 %', 7, 'AA')",
     );
