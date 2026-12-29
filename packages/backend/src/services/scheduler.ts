@@ -2,10 +2,20 @@ import { unlinkSync } from "node:fs";
 import { closeDatabase, initDatabase } from "../database/connection";
 import { runMigrations } from "../database/migrations";
 import { seed, seedDemoData } from "../database/seed";
+import { cleanUpPlugins } from "../plugins/clean-up";
+import { runPluginMigrations } from "../plugins/runner";
 import { getEnv } from "../utils/env";
 import { logger } from "../utils/logger";
+import { loadRates } from "./exchange-rate.service";
+import { markOverdueInvoices } from "./invoice.service";
+import { applyLateFees } from "./late-fee.service";
+import { tickWebhooks } from "./outgoing-webhooks.service";
+import { autoExpireQuotes } from "./quote.service";
+import { processQuoteReminders } from "./quote-reminder.service";
 import { processAllDue } from "./recurring.service";
+import { processRecurringExpenses } from "./recurring-expense.service";
 import { processAllReminders } from "./reminder.service";
+import { processAllStatements } from "./statement-schedule.service";
 
 let intervalId: ReturnType<typeof setInterval> | null = null;
 let demoIntervalId: ReturnType<typeof setInterval> | null = null;
@@ -53,16 +63,24 @@ export async function resetDemoData(): Promise<void> {
   if (!demoResetEnabled) {
     throw new Error("resetDemoData is disabled in this deployment");
   }
+  // It deletes the database file: never on an install that holds real data,
+  // whoever calls it.
+  if (!env.DEMO_MODE) {
+    throw new Error("resetDemoData only runs with DEMO_MODE=true");
+  }
   try {
-    // Close DB, delete file, reinitialize from scratch
+    // Close DB, delete the file and its WAL, reinitialize from scratch
     closeDatabase();
-    try {
-      unlinkSync(env.DATABASE_PATH);
-    } catch {
-      // File may not exist on first run
+    for (const suffix of ["", "-wal", "-shm"]) {
+      try {
+        unlinkSync(env.DATABASE_PATH + suffix);
+      } catch {
+        // File may not exist on first run
+      }
     }
     initDatabase();
     runMigrations();
+    runPluginMigrations();
     await seed();
     seedDemoData();
     logger.info("Demo database reset complete.");
@@ -71,7 +89,11 @@ export async function resetDemoData(): Promise<void> {
   }
 }
 
-async function runScheduledTasks(): Promise<void> {
+/** One run of everything the scheduler does. */
+export async function runScheduledTasks(): Promise<void> {
+  // First, so the invoices below in a foreign currency get today's rate.
+  await loadRates();
+
   try {
     const recurring = await processAllDue();
     if (recurring.generated > 0 || recurring.errors > 0) {
@@ -85,12 +107,75 @@ async function runScheduledTasks(): Promise<void> {
   }
 
   try {
+    const expenses = processRecurringExpenses();
+    if (expenses.generated > 0 || expenses.errors > 0) {
+      logger.info(
+        { generated: expenses.generated, errors: expenses.errors },
+        "Scheduler: recurring expenses added",
+      );
+    }
+  } catch (err) {
+    logger.error({ err }, "Scheduler recurring expense error");
+  }
+
+  // Also done whenever invoices are listed; here so invoice.overdue fires
+  // even when nobody opens the app.
+  try {
+    const overdue = markOverdueInvoices();
+    if (overdue > 0) logger.info({ overdue }, "Scheduler: invoices marked overdue");
+  } catch (err) {
+    logger.error({ err }, "Scheduler overdue error");
+  }
+
+  // Also done whenever invoices are listed; here, before the reminders and the
+  // statements, so that they name what is owed.
+  try {
+    const fees = applyLateFees({ byTheHour: true });
+    if (fees > 0) logger.info({ fees }, "Scheduler: late fees added");
+  } catch (err) {
+    logger.error({ err }, "Scheduler late fee error");
+  }
+
+  // Also done whenever quotes are listed; here so a quote nobody looks at
+  // expires too, before a reminder could go out about it.
+  try {
+    const expired = autoExpireQuotes();
+    if (expired > 0) logger.info({ expired }, "Scheduler: quotes expired");
+  } catch (err) {
+    logger.error({ err }, "Scheduler quote expiry error");
+  }
+
+  try {
     const reminders = await processAllReminders();
     if (reminders.sent > 0 || reminders.errors > 0) {
       logger.info({ sent: reminders.sent, errors: reminders.errors }, "Scheduler: reminders sent");
     }
   } catch (err) {
     logger.error({ err }, "Scheduler reminder error");
+  }
+
+  try {
+    const reminders = await processQuoteReminders();
+    if (reminders.sent > 0 || reminders.errors > 0) {
+      logger.info(
+        { sent: reminders.sent, errors: reminders.errors },
+        "Scheduler: quote reminders sent",
+      );
+    }
+  } catch (err) {
+    logger.error({ err }, "Scheduler quote reminder error");
+  }
+
+  try {
+    const statements = await processAllStatements();
+    if (statements.sent > 0 || statements.errors > 0) {
+      logger.info(
+        { sent: statements.sent, errors: statements.errors },
+        "Scheduler: customer statements sent",
+      );
+    }
+  } catch (err) {
+    logger.error({ err }, "Scheduler statement error");
   }
 
   try {
@@ -105,4 +190,12 @@ async function runScheduledTasks(): Promise<void> {
   } catch (err) {
     logger.error({ err }, "Scheduler auto-bill error");
   }
+
+  try {
+    tickWebhooks();
+  } catch (err) {
+    logger.error({ err }, "Scheduler webhook delivery error");
+  }
+
+  cleanUpPlugins();
 }

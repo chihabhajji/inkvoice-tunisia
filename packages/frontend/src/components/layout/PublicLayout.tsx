@@ -1,7 +1,11 @@
-import { FileText, Printer } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { Download, FileText, Printer } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { Outlet, useLocation, useParams } from "react-router-dom";
+import { toast } from "sonner";
+import { ApiError, api } from "@/api/client";
+import { usePdfDownload } from "@/hooks/use-pdf-download";
 import { useTranslation } from "@/i18n";
+import { PRINT_STYLE } from "@/lib/document-frame";
 
 export function PublicLayout() {
   const { t } = useTranslation();
@@ -12,15 +16,43 @@ export function PublicLayout() {
   // The layout is shared by the public invoice and quote pages — pick the
   // label (header + document title) and preview endpoint by route.
   const isQuote = location.pathname.startsWith("/public/quote/");
-  const docLabel = isQuote ? t("public.quote") : t("public.invoice");
+  // Only the page itself knows that its invoice is a credit note, or its quote a
+  // pro forma invoice, and says so.
+  const [isOtherKind, setIsOtherKind] = useState(false);
+  const docLabel = t(
+    isQuote
+      ? isOtherKind
+        ? "public.proforma"
+        : "public.quote"
+      : isOtherKind
+        ? "public.credit_note"
+        : "public.invoice",
+  );
 
   useEffect(() => {
     const previous = document.title;
-    document.title = `${docLabel} — Inkvoice`;
+    document.title = `${docLabel} · Inkvoice`;
     return () => {
       document.title = previous;
     };
   }, [docLabel]);
+
+  const pdfDownload = usePdfDownload();
+  const [downloading, setDownloading] = useState(false);
+
+  // With a PDF renderer the server prints the PDF; without one, print the page here.
+  async function handleDownload() {
+    setDownloading(true);
+    try {
+      await api.downloadPdf(`/public/${isQuote ? "quotes" : "invoices"}/${shareToken}/pdf`);
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "PDF_RENDERER_NOT_CONFIGURED")
+        await handlePrint();
+      else toast.error(t("common.pdf_failed"));
+    } finally {
+      setDownloading(false);
+    }
+  }
 
   async function handlePrint() {
     try {
@@ -34,10 +66,7 @@ export function PublicLayout() {
       const doc = iframe.contentDocument || iframe.contentWindow?.document;
       if (!doc) return;
       const printHtml = html.includes("</head>")
-        ? html.replace(
-            "</head>",
-            "<style>@page { size: A4; margin: 10mm; } body { padding: 10mm; }</style></head>",
-          )
+        ? html.replace("</head>", `${PRINT_STYLE}</head>`)
         : html;
       doc.open();
       doc.write(printHtml);
@@ -58,19 +87,22 @@ export function PublicLayout() {
         {shareToken && (
           <button
             type="button"
-            onClick={handlePrint}
+            onClick={pdfDownload ? handleDownload : handlePrint}
+            disabled={downloading}
             className="inline-flex items-center gap-1.5 rounded-md border border-input bg-background px-3 py-1.5 text-sm font-medium hover:bg-accent hover:text-accent-foreground cursor-pointer"
           >
-            <Printer className="h-4 w-4" />
-            {t("public.print_save_pdf")}
+            {pdfDownload ? <Download className="h-4 w-4" /> : <Printer className="h-4 w-4" />}
+            {pdfDownload ? t("public.download_pdf") : t("public.print_save_pdf")}
           </button>
         )}
       </header>
       <main className="max-w-4xl mx-auto py-8 px-4">
-        <Outlet />
+        <Outlet context={setIsOtherKind} />
       </main>
       <iframe
         ref={printIframeRef}
+        // The written document runs no scripts; Print still works.
+        sandbox="allow-same-origin allow-modals"
         style={{
           position: "fixed",
           left: "-9999px",
@@ -79,7 +111,7 @@ export function PublicLayout() {
           height: "297mm",
           border: "none",
         }}
-        title="Print"
+        title={t("invoices.print")}
       />
     </div>
   );

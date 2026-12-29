@@ -9,12 +9,18 @@
 export interface CheckoutContext {
   invoiceId: string;
   shareToken: string;
-  /** Outstanding balance to charge, in the invoice currency. */
+  /** What to charge, in the invoice currency. */
   amount: number;
+  /**
+   * The early-payment discount this amount settles the invoice with. The
+   * gateway sends it along and books it with the payment, whenever that is
+   * confirmed (see recordGatewayPayment).
+   */
+  cashDiscount?: number;
   /** ISO 4217 currency code (e.g. "USD"). */
   currency: string;
   customerEmail: string | null;
-  /** Where the provider sends the payer after a successful payment. */
+  /** Where the provider sends the payer after a successful payment. Has a query already. */
   successUrl: string;
   /** Where the provider sends the payer if they cancel. */
   cancelUrl: string;
@@ -61,11 +67,15 @@ export interface PaymentGateway {
 /** Everything a gateway needs to charge a stored method with nobody present. */
 export interface OffSessionContext {
   invoiceId: string;
-  /** Outstanding balance, in the invoice currency. Always server-derived. */
+  /** What to charge, in the invoice currency. Always server-derived. */
   amount: number;
+  /** The early-payment discount this amount settles the invoice with. */
+  cashDiscount?: number;
   currency: string;
   gatewayCustomerId: string;
   gatewayMethodId: string;
+  /** "card" (the default) or "sepa_debit". */
+  methodType?: string;
   /** 1-based. Forms the idempotency key, so a retry is a distinct charge. */
   attemptNo: number;
 }
@@ -77,7 +87,12 @@ export type OffSessionStatus =
   /** Transient. Worth retrying on a schedule. */
   | "soft_failed"
   /** Permanent for this card. Retrying only burns retries. */
-  | "hard_failed";
+  | "hard_failed"
+  /**
+   * Accepted but not settled: a bank debit takes days. The outcome arrives
+   * later as a webhook, so this is neither a success nor a failure yet.
+   */
+  | "processing";
 
 export interface OffSessionResult {
   status: OffSessionStatus;

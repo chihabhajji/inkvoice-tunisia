@@ -232,9 +232,21 @@ describe("banking contracts and snapshots", () => {
     saveAccount({ ...a, archived: true }, a.id);
     expect(() => markSent(invoice.id)).toThrow("active");
     expect(getInvoice(invoice.id)?.status).toBe("draft");
+    // Null is no account of its own, which prints the bank details in Settings.
+    updateSettings({ company_bank_details: "Legacy instructions" });
+    const unset = updateInvoice(invoice.id, { ...data, bank_account_id: null });
+    expect([unset?.bank_account_id, unset?.payment_details?.bank_details]).toEqual([
+      null,
+      "Legacy instructions",
+    ]);
+    updateSettings({ company_bank_details: "" });
+    // "none" prints nothing, and reads back as it was written.
+    const none = updateInvoice(invoice.id, { ...data, bank_account_id: "none" });
+    expect([none?.bank_account_id, none?.payment_details?.bank_details]).toEqual(["none", ""]);
     expect(
-      updateInvoice(invoice.id, { ...data, bank_account_id: null })?.payment_details?.bank_details,
-    ).toBe("");
+      updateInvoice(invoice.id, { ...data, bank_account_id: none?.bank_account_id })
+        ?.bank_account_id,
+    ).toBe("none");
     markSent(invoice.id);
     expect(buildInvoiceContext(invoice.id)?.company.bank_details).toBe("");
   });

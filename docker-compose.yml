@@ -1,20 +1,25 @@
 services:
   app:
     # Prebuilt multi-arch image (linux/amd64 + linux/arm64) - no build step needed.
-    # `latest` tracks main; pin a release tag (e.g. :0.3.7) for stable deployments.
+    # `latest` is the newest release; pin a tag (e.g. :0.9.1) to choose when to update.
     # To build from source instead: docker compose -f docker-compose.dev.yml up
     image: ghcr.io/pigontech/inkvoice:latest
     # Always re-check the registry on `up`. Without this, compose's default
     # pull policy is "missing": a locally cached :latest tag means a redeploy
-    # silently runs the stale image instead of the one CI just pushed.
+    # silently runs the stale image instead of the newest release.
     pull_policy: always
     ports:
-      - "3000:3000"
+      # Published on every host address by default. Behind a reverse proxy on
+      # this host, set HOST_BIND_ADDRESS=127.0.0.1 in .env so port 3000 is not
+      # reachable from outside, around the proxy.
+      - "${HOST_BIND_ADDRESS:-0.0.0.0}:3000:3000"
     volumes:
       - invoice-data:/app/data
     environment:
-      # Left empty so the app owns the defaults (admin/changeme, or demo/demo
-      # when DEMO_MODE=true). Set them in .env to override.
+      # The first admin account, created on the first start only. Set
+      # ADMIN_PASS in .env before that start: without it the app refuses to
+      # create the account (a published default would let anyone in). Later
+      # starts ignore both; change the password in the app.
       ADMIN_USER: ${ADMIN_USER:-}
       ADMIN_PASS: ${ADMIN_PASS:-}
       # Required. No fallback on purpose: a shipped default secret would be
@@ -23,19 +28,80 @@ services:
       DATABASE_PATH: /app/data/invoice.db
       PORT: "3000"
       HOST: 0.0.0.0
-      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      # Secure cookies are only sent over https. Opening Inkvoice over plain
+      # http (a LAN address, no reverse proxy)? Set COOKIE_SECURE=false in .env.
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      # The public https address. E-mailed invoice, quote and portal links and
+      # payment return URLs use it; without it they only follow a browser that
+      # is on the same host.
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      # Whose X-Forwarded-For to believe for rate limits: "private" (a proxy
+      # on this host or Docker network), "true", "false" or "cloudflare";
+      # "x-real-ip" believes X-Real-IP instead (Railway).
+      TRUST_PROXY: ${TRUST_PROXY:-private}
+      # All of the following is optional, and empty means the default. What each
+      # setting does: https://docs.inkvoice.app/guide/configuration
+      SESSION_TTL: ${SESSION_TTL:-}
+      DEVICE_SESSION_IDLE_DAYS: ${DEVICE_SESSION_IDLE_DAYS:-}
+      ENABLE_HSTS: ${ENABLE_HSTS:-}
+      RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-}
+      RATE_LIMIT_MAX_ATTEMPTS: ${RATE_LIMIT_MAX_ATTEMPTS:-}
+      RATE_LIMIT_WINDOW: ${RATE_LIMIT_WINDOW:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      UPDATE_CHECK: ${UPDATE_CHECK:-}
       DEMO_MODE: ${DEMO_MODE:-false}
       DEMO_RESET_INTERVAL: ${DEMO_RESET_INTERVAL:-86400000}
       SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
+      # Logs, metrics and error reports
+      LOG_LEVEL: ${LOG_LEVEL:-}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_RELEASE: ${SENTRY_RELEASE:-}
+      # Single sign-on
+      OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_SCOPE: ${OIDC_SCOPE:-}
+      OIDC_ALLOWED_DOMAINS: ${OIDC_ALLOWED_DOMAINS:-}
+      OIDC_AUTO_PROVISION: ${OIDC_AUTO_PROVISION:-}
+      OIDC_PROVIDER_NAME: ${OIDC_PROVIDER_NAME:-}
+      # Online payments
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_PUBLISHABLE_KEY: ${STRIPE_PUBLISHABLE_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      PAYPAL_CLIENT_ID: ${PAYPAL_CLIENT_ID:-}
+      PAYPAL_SECRET: ${PAYPAL_SECRET:-}
+      PAYPAL_WEBHOOK_ID: ${PAYPAL_WEBHOOK_ID:-}
+      PAYPAL_ENV: ${PAYPAL_ENV:-}
+      # Email
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: "${SMTP_PORT:-587}"
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASS: ${SMTP_PASS:-}
       SMTP_FROM: ${SMTP_FROM:-}
       SMTP_SECURE: ${SMTP_SECURE:-false}
+      # Attach invoice and quote PDFs to emails: http://gotenberg:3000 with the
+      # gotenberg service below, or the address of a renderer you already run.
+      PDF_RENDERER_URL: ${PDF_RENDERER_URL:-}
+      PDF_RENDERER: ${PDF_RENDERER:-gotenberg}
     restart: unless-stopped
     # Bun sizes its heap to the memory it can see - keep this cap.
     mem_limit: 512m
+
+  # Optional: prints invoice and quote PDFs for email attachments. Start it with
+  # `docker compose --profile pdf up -d` and set PDF_RENDERER_URL in .env. The
+  # flags let it print only the page Inkvoice sends: no scripts, and no
+  # requests to any other address. Its port stays inside this network.
+  gotenberg:
+    image: gotenberg/gotenberg:8-chromium
+    profiles: ["pdf"]
+    command:
+      - gotenberg
+      - --chromium-allow-list=^file:///tmp/
+      - --chromium-deny-private-ips
+      - --chromium-deny-public-ips
+      - --chromium-disable-javascript
+    restart: unless-stopped
 
 volumes:
   invoice-data:

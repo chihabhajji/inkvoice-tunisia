@@ -10,7 +10,7 @@ import { Link, useParams } from "react-router-dom";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -21,6 +21,8 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { useTranslation } from "@/i18n";
+import { formatApiError } from "@/lib/format-api-error";
+import { formatDate } from "@/lib/utils";
 import {
   blockedChipKey,
   CATEGORIES,
@@ -38,6 +40,7 @@ import {
 } from "./catalog";
 import { catalogIcon } from "./icon-map";
 import { PluginDetailView } from "./PluginDetailView";
+import { useLocalizedEntries } from "./use-localized-entries";
 import { usePluginsStore } from "./use-plugins.store";
 
 const STATUS_FILTERS: StatusFilter[] = ["all", "enabled", "disabled", "planned"];
@@ -65,18 +68,24 @@ function EnableSwitch({ entry }: { entry: CatalogPluginEntry }) {
   const [saving, setSaving] = useState(false);
   if (entry.blockedReason !== null) return null;
   return (
-    <Switch
-      checked={entry.enabled}
-      disabled={!loaded || saving}
-      aria-label={`${t(entry.enabled ? "plugins.disable" : "plugins.enable")}: ${entry.name}`}
-      onCheckedChange={(next) => {
-        setSaving(true);
-        setEnabled(entry.id, next)
-          .then(() => toast.success(t(next ? "plugins.enabled_toast" : "plugins.disabled_toast")))
-          .catch((e: Error) => toast.error(e.message))
-          .finally(() => setSaving(false));
-      }}
-    />
+    // The switch is named after the plugin; the word beside it says what it is set to.
+    <div className="flex items-center gap-2 text-xs text-muted-foreground">
+      <span aria-hidden="true">
+        {t(entry.enabled ? "plugins.switch_on" : "plugins.switch_off")}
+      </span>
+      <Switch
+        checked={entry.enabled}
+        disabled={!loaded || saving}
+        aria-label={t("plugins.switch_named", { name: entry.name })}
+        onCheckedChange={(next) => {
+          setSaving(true);
+          setEnabled(entry.id, next)
+            .then(() => toast.success(t(next ? "plugins.enabled_toast" : "plugins.disabled_toast")))
+            .catch((e: unknown) => toast.error(formatApiError(e, t)))
+            .finally(() => setSaving(false));
+        }}
+      />
+    </div>
   );
 }
 
@@ -134,9 +143,7 @@ function SyncFooter({ provenance }: { provenance: CatalogProvenance }) {
   const origin = catalogOrigin(provenance);
   // The catalog's own build date, so a fresh fetch of stale data reads as
   // stale data rather than as freshness.
-  const published = provenance.publishedAt
-    ? new Date(provenance.publishedAt).toLocaleDateString()
-    : null;
+  const published = provenance.publishedAt ? formatDate(provenance.publishedAt) : null;
 
   // Off is not a dead end: the same footer offers the way back, or an install
   // that switched egress off could only restore it through the settings API.
@@ -150,7 +157,7 @@ function SyncFooter({ provenance }: { provenance: CatalogProvenance }) {
             size="sm"
             className="h-6 px-2 text-xs"
             disabled={loading}
-            onClick={() => turnOn().catch((e: Error) => toast.error(e.message))}
+            onClick={() => turnOn().catch((e: unknown) => toast.error(formatApiError(e, t)))}
           >
             {t("plugins.footer_turn_on")}
           </Button>
@@ -195,7 +202,7 @@ function SyncFooter({ provenance }: { provenance: CatalogProvenance }) {
           variant="ghost"
           size="sm"
           className="h-6 px-2 text-xs"
-          onClick={() => turnOff().catch((e: Error) => toast.error(e.message))}
+          onClick={() => turnOff().catch((e: unknown) => toast.error(formatApiError(e, t)))}
         >
           {t("plugins.footer_turn_off")}
         </Button>
@@ -206,7 +213,7 @@ function SyncFooter({ provenance }: { provenance: CatalogProvenance }) {
 
 function PluginsMasterView() {
   const { t } = useTranslation();
-  const entries = usePluginsStore((s) => s.entries);
+  const entries = useLocalizedEntries();
   const provenance = usePluginsStore((s) => s.provenance);
   const loaded = usePluginsStore((s) => s.loaded);
   const error = usePluginsStore((s) => s.error);
@@ -233,9 +240,10 @@ function PluginsMasterView() {
   };
 
   return (
-    <Card>
+    <Card className="mt-4">
+      {/* The tab is already called Plugins, so the card opens with what they are. */}
       <CardHeader>
-        <CardTitle>{t("plugins.title")}</CardTitle>
+        <CardDescription>{t("plugins.description")}</CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -243,10 +251,20 @@ function PluginsMasterView() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t("plugins.search_placeholder")}
+            aria-label={t("plugins.search_placeholder")}
+            type="search"
             className="h-8 w-56"
           />
-          <Select value={category} onValueChange={(v) => v && setCategory(v)}>
-            <SelectTrigger size="sm" className="gap-1.5 w-44">
+          <Select
+            value={category}
+            onValueChange={(v) => v && setCategory(v)}
+            // The trigger shows an item's label; without this list it shows the raw value.
+            items={{
+              all: t("plugins.filter_all"),
+              ...Object.fromEntries(CATEGORIES.map((c) => [c, t(`plugins.filter_${c}`)])),
+            }}
+          >
+            <SelectTrigger className="gap-1.5 w-44" aria-label={t("plugins.filter_category")}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -258,10 +276,14 @@ function PluginsMasterView() {
               ))}
             </SelectContent>
           </Select>
-          <div className="flex items-center gap-1">
+          <fieldset
+            aria-label={t("plugins.status_label")}
+            className="flex min-w-0 flex-wrap items-center gap-1"
+          >
             {STATUS_FILTERS.map((s) => (
               <Button
                 key={s}
+                aria-pressed={status === s}
                 variant={status === s ? "default" : "outline"}
                 size="sm"
                 className="h-8 px-3"
@@ -270,9 +292,13 @@ function PluginsMasterView() {
                 {t(`plugins.status_${s}`)}
               </Button>
             ))}
-          </div>
-          <div className="ml-auto flex items-center gap-1">
+          </fieldset>
+          <fieldset
+            aria-label={t("plugins.view_label")}
+            className="ml-auto flex min-w-0 items-center gap-1"
+          >
             <Button
+              aria-pressed={view === "grid"}
               variant={view === "grid" ? "default" : "outline"}
               size="sm"
               className="h-8 px-2"
@@ -282,6 +308,7 @@ function PluginsMasterView() {
               <LayoutGrid className="h-4 w-4" />
             </Button>
             <Button
+              aria-pressed={view === "list"}
               variant={view === "list" ? "default" : "outline"}
               size="sm"
               className="h-8 px-2"
@@ -290,7 +317,7 @@ function PluginsMasterView() {
             >
               <List className="h-4 w-4" />
             </Button>
-          </div>
+          </fieldset>
         </div>
 
         {loaded && entries.length === 0 && !error && (
@@ -304,7 +331,7 @@ function PluginsMasterView() {
           <div className="flex items-center gap-3 text-sm text-destructive">
             <span>
               {t(entries.length > 0 ? "plugins.refresh_failed" : "plugins.load_failed", {
-                reason: error,
+                reason: formatApiError(error, t),
               })}
             </span>
             <Button variant="outline" size="sm" onClick={() => void refresh()}>
@@ -329,7 +356,7 @@ function PluginsMasterView() {
           </div>
         )}
 
-        <div className={view === "grid" ? "grid gap-3 md:grid-cols-2" : "space-y-2"}>
+        <div className={view === "grid" ? "grid grid-cols-1 gap-3 md:grid-cols-2" : "space-y-2"}>
           {filtered.map((p) => (
             <PluginCard key={p.id} entry={p} view={view} />
           ))}
@@ -343,6 +370,10 @@ function PluginsMasterView() {
 
 export function PluginsSettingsTab() {
   const { pluginId } = useParams<{ pluginId?: string }>();
-  if (pluginId) return <PluginDetailView pluginId={pluginId} />;
-  return <PluginsMasterView />;
+  // As wide as the other settings tabs.
+  return (
+    <div className="max-w-3xl">
+      {pluginId ? <PluginDetailView pluginId={pluginId} /> : <PluginsMasterView />}
+    </div>
+  );
 }

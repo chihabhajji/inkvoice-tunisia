@@ -1,5 +1,5 @@
 import type { CsvColumn } from "../utils/csv";
-import { requireTwoDecimalCurrency } from "../utils/currency";
+import { requireTwoDecimalCurrency, round2 } from "../utils/currency";
 import type {
   ExpenseExportRow,
   InvoiceExportRow,
@@ -17,10 +17,16 @@ import type {
  */
 
 export type ExportFormat = "xero" | "quickbooks";
-export type ExportDataset = "invoices" | "payments" | "expenses";
+/** Xero takes credit notes in the file with the invoices, QuickBooks in one of their own. */
+export type ExportDataset = "invoices" | "credit_notes" | "payments" | "expenses";
 
 export const EXPORT_FORMATS: readonly ExportFormat[] = ["xero", "quickbooks"];
-export const EXPORT_DATASETS: readonly ExportDataset[] = ["invoices", "payments", "expenses"];
+export const EXPORT_DATASETS: readonly ExportDataset[] = [
+  "invoices",
+  "credit_notes",
+  "payments",
+  "expenses",
+];
 
 export interface FormatOptions {
   /** Xero sales account code for invoice lines (default "200"). */
@@ -36,8 +42,8 @@ export interface ExportLayout<T> {
 
 // --- shared formatters ---------------------------------------------------
 
-const money = (v: unknown, row: { currency: string }): string => {
-  requireTwoDecimalCurrency(row.currency, "Accounting export");
+const money = (v: unknown, row?: { currency: string }): string => {
+  if (row) requireTwoDecimalCurrency(row.currency, "Accounting export");
   return v === null || v === undefined || v === "" ? "" : Number(v).toFixed(2);
 };
 
@@ -64,6 +70,26 @@ function lit<T extends { currency: unknown }>(header: string, value: string): Cs
 
 // --- invoices ------------------------------------------------------------
 
+/**
+ * A quantity and a unit price that make the line's amount: Xero gets no amount,
+ * it multiplies the two, and in the QuickBooks file the amount stands next to
+ * them. Two decimals where they make the amount, else the four that Xero keeps.
+ * A large quantity can need more, and then the line goes out as one piece at its
+ * amount.
+ */
+function pricedLine({ quantity, unit_price, line_total }: InvoiceExportRow): {
+  quantity: number;
+  price: string;
+} {
+  const price = [unit_price.toFixed(2), unit_price.toFixed(4), (line_total / quantity).toFixed(4)];
+  const fits = price.find((p) => round2(quantity * Number(p)) === line_total);
+  return fits ? { quantity, price: fits } : { quantity: 1, price: money(line_total) };
+}
+
+/**
+ * Xero has no import for credit notes: a line with a negative price in this file
+ * makes one. They have no due date here, and Xero wants the column filled.
+ */
 function xeroInvoiceColumns(opts: FormatOptions): CsvColumn<InvoiceExportRow>[] {
   return [
     { header: "ContactName", key: "customer_name" },
@@ -74,12 +100,24 @@ function xeroInvoiceColumns(opts: FormatOptions): CsvColumn<InvoiceExportRow>[] 
     { header: "POPostalCode", key: "customer_postal_code" },
     { header: "POCountry", key: "customer_country" },
     { header: "InvoiceNumber", key: "invoice_number" },
-    { header: "Reference", key: "notes" },
+    {
+      header: "Reference",
+      key: "notes",
+      formatter: (_v, row) => row.reference_invoice_number ?? row.notes ?? "",
+    },
     { header: "InvoiceDate", key: "issue_date" },
-    { header: "DueDate", key: "due_date" },
+    {
+      header: "DueDate",
+      key: "due_date",
+      formatter: (_v, row) => row.due_date ?? (row.type === "credit_note" ? row.issue_date : ""),
+    },
     { header: "Description", key: "item_description" },
-    { header: "Quantity", key: "quantity", formatter: qty },
-    { header: "UnitAmount", key: "unit_price", formatter: money },
+    {
+      header: "Quantity",
+      key: "quantity",
+      formatter: (_v, row) => qty(pricedLine(row).quantity),
+    },
+    { header: "UnitAmount", key: "unit_price", formatter: (_v, row) => pricedLine(row).price },
     lit("AccountCode", opts.salesAccount),
     { header: "TaxType", key: "tax_rate", formatter: xeroTaxType("sales") },
     { header: "TaxAmount", key: "tax_amount", formatter: money },
@@ -95,13 +133,59 @@ const qboInvoiceColumns: CsvColumn<InvoiceExportRow>[] = [
   // Left blank: QuickBooks asks for a default Product/Service for blank rows on import.
   { header: "Item(Product/Service)", key: "item_description", formatter: () => "" },
   { header: "ItemDescription", key: "item_description" },
-  { header: "ItemQuantity", key: "quantity", formatter: qty },
-  { header: "ItemRate", key: "unit_price", formatter: money },
+  {
+    header: "ItemQuantity",
+    key: "quantity",
+    formatter: (_v, row) => qty(pricedLine(row).quantity),
+  },
+  { header: "ItemRate", key: "unit_price", formatter: (_v, row) => pricedLine(row).price },
   { header: "ItemAmount", key: "line_total", formatter: money },
   { header: "Currency", key: "currency" },
   { header: "Taxable", key: "tax_rate", formatter: taxableYN },
   { header: "TaxRate", key: "tax_rate", formatter: qty },
 ];
+
+/** QuickBooks wants the amounts of a credit note positive. */
+const turned = (amount: number): number => 0 - amount;
+
+const turnedLine = (row: InvoiceExportRow) =>
+  pricedLine({
+    ...row,
+    unit_price: turned(row.unit_price),
+    line_total: turned(row.line_total),
+  });
+
+const qboCreditNoteColumns: CsvColumn<InvoiceExportRow>[] = [
+  { header: "CreditNoteNo", key: "invoice_number" },
+  { header: "Customer", key: "customer_name" },
+  { header: "CreditNoteDate", key: "issue_date" },
+  { header: "Item(Product/Service)", key: "item_description", formatter: () => "" },
+  { header: "ItemDescription", key: "item_description" },
+  {
+    header: "ItemQuantity",
+    key: "quantity",
+    formatter: (_v, row) => qty(turnedLine(row).quantity),
+  },
+  { header: "ItemRate", key: "unit_price", formatter: (_v, row) => turnedLine(row).price },
+  {
+    header: "ItemAmount",
+    key: "line_total",
+    formatter: (_v, row) => money(turned(row.line_total)),
+  },
+  { header: "Currency", key: "currency" },
+  { header: "Taxable", key: "tax_rate", formatter: taxableYN },
+  { header: "TaxRate", key: "tax_rate", formatter: qty },
+  {
+    header: "Memo",
+    key: "reference_invoice_number",
+    formatter: (v, row) => (v ? `Invoice ${v}` : (row.notes ?? "")),
+  },
+];
+
+export const quickbooksCreditNotes: ExportLayout<InvoiceExportRow> = {
+  columns: qboCreditNoteColumns,
+  filenameStem: "credit-notes-quickbooks",
+};
 
 export function getInvoiceLayout(
   format: ExportFormat,
@@ -156,11 +240,15 @@ export function getExpenseLayout(
 
 // --- payments (bank statement / bank transactions) ----------------------
 
+/** What a payment is for: "Invoice INV-1", or "Refund CN-1" when a credit note was paid back. */
+const paidFor = (row: PaymentExportRow): string =>
+  `${row.kind === "refund" ? "Refund" : "Invoice"} ${row.invoice_number}`;
+
 const xeroPaymentColumns: CsvColumn<PaymentExportRow>[] = [
   { header: "Date", key: "payment_date" },
   { header: "Amount", key: "amount", formatter: money },
   { header: "Payee", key: "customer_name" },
-  { header: "Description", key: "invoice_number", formatter: (v) => `Invoice ${v ?? ""}`.trim() },
+  { header: "Description", key: "invoice_number", formatter: (_v, row) => paidFor(row) },
   {
     header: "Reference",
     key: "reference",
@@ -175,7 +263,7 @@ const qboPaymentColumns: CsvColumn<PaymentExportRow>[] = [
     key: "invoice_number",
     formatter: (_v, row) => {
       const ref = row.reference ? ` (${row.reference})` : "";
-      return `${row.customer_name ?? "Customer"} - Invoice ${row.invoice_number}${ref}`;
+      return `${row.customer_name ?? "Customer"} - ${paidFor(row)}${ref}`;
     },
   },
   { header: "Amount", key: "amount", formatter: money },

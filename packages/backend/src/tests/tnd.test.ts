@@ -96,7 +96,7 @@ test("one unpaid millime remains unpaid, then settles and payment deletion resto
   const last = recordPayment(inv.id, { amount: 0.001, payment_date: inv.issue_date });
   expect(last.success).toBe(true);
   expect(getInvoice(inv.id)?.status).toBe("paid");
-  if (last.success) deletePayment(last.data.id);
+  if (last.success) deletePayment(inv.id, last.data.id);
   expect(getInvoice(inv.id)?.amount_paid).toBe(1.233);
   expect(getInvoice(inv.id)?.status).toBe("partially_paid");
 });
@@ -134,13 +134,15 @@ test("expenses, consolidation, credits and recurring invoices preserve TND", asy
   expect(createConsolidated({ customer_id: customerId, invoice_ids: [a.id, b.id] }).total).toBe(
     2.468,
   );
-  markSent(a.id);
-  const credit = createCreditNote(a.id);
+  // Merging moves the drafts it merged to the trash, so these are new ones.
+  const sent = draft();
+  markSent(sent.id);
+  const credit = createCreditNote(sent.id);
   expect(credit.success).toBe(true);
   if (credit.success) expect(credit.data.total).toBe(-1.234);
   const recurring = createRecurring({
     customer_id: customerId,
-    template_invoice_id: b.id,
+    template_invoice_id: draft().id,
     frequency: "monthly",
     next_run_date: "2026-09-18",
   });

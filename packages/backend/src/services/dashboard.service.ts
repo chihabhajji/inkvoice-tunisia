@@ -1,5 +1,8 @@
 import { getDb } from "../database/connection";
+import { todayIso } from "../utils/date";
 import { getBaseCurrency } from "./exchange-rate.service";
+import { KEPT_TOTAL, OPEN_AMOUNT, SETTLED } from "./open-amount";
+import { cardFeesByMonth, sumOf, unratedInvoices } from "./report.service";
 
 /** YYYY-MM keys for the trailing 12 months ending at the current month. */
 function trailingMonthKeys(): string[] {
@@ -36,20 +39,31 @@ export function getStats() {
   // installs get a meaningful single total instead of summing raw amounts.
   const baseCurrency = getBaseCurrency();
 
-  // Revenue includes paid credit notes (negative totals subtract automatically)
+  // Revenue includes settled credit notes (negative totals subtract automatically)
   const revenue = db
     .query(
-      "SELECT COALESCE(SUM(total * COALESCE(exchange_rate, 1)), 0) as total FROM invoices WHERE status IN ('paid', 'complete') AND deleted_at IS NULL",
+      `SELECT COALESCE(SUM(${KEPT_TOTAL} * COALESCE(i.exchange_rate, 1)), 0) as total FROM invoices i WHERE ${SETTLED} AND i.deleted_at IS NULL`,
     )
     .get() as { total: number };
 
-  // Outstanding is the unpaid balance, so partially paid invoices count with
-  // what is still due and payments already received on them are left out.
+  // Outstanding is what is still open on each invoice. A credit note counts
+  // there, on the invoice it corrects, and not as a document of its own.
   const outstanding = db
     .query(
-      "SELECT COALESCE(SUM((total - COALESCE(amount_paid, 0)) * COALESCE(exchange_rate, 1)), 0) as total FROM invoices WHERE status IN ('sent', 'partially_paid', 'overdue') AND deleted_at IS NULL",
+      `SELECT COALESCE(SUM(${OPEN_AMOUNT} * COALESCE(i.exchange_rate, 1)), 0) as total FROM invoices i WHERE i.status IN ('sent', 'partially_paid', 'overdue') AND i.deleted_at IS NULL`,
     )
     .get() as { total: number };
+
+  // The part of it past the due date: sent and partially paid invoices turn
+  // overdue on the hourly run, so the date decides, as it does there.
+  const overdue = db
+    .query(
+      `SELECT COALESCE(SUM(${OPEN_AMOUNT} * COALESCE(i.exchange_rate, 1)), 0) as total
+       FROM invoices i
+       WHERE i.status IN ('sent', 'partially_paid', 'overdue') AND i.deleted_at IS NULL
+         AND i.due_date IS NOT NULL AND i.due_date < ?`,
+    )
+    .get(todayIso()) as { total: number };
 
   // Status counts for invoices only (exclude credit notes)
   const statusCounts = db
@@ -65,12 +79,15 @@ export function getStats() {
     .get() as { count: number; total: number };
 
   // Total expenses (all-time) for the net-income figure. Revenue uses paid
-  // invoices above, so net income = realised revenue − all recorded expenses.
+  // invoices above, so net income = realised revenue + card fees − all recorded
+  // expenses, as in profit and loss.
   const expenses = db
     .query("SELECT COALESCE(SUM(total * COALESCE(exchange_rate, 1)), 0) as total FROM expenses")
     .get() as {
     total: number;
   };
+
+  const cardFees = cardFeesByMonth({});
 
   const customerCount = db.query("SELECT COUNT(*) as count FROM customers").get() as {
     count: number;
@@ -84,19 +101,19 @@ export function getStats() {
   // (when did revenue spike? when did outstanding pile up?).
   const revenuePerMonth = db
     .query(
-      `SELECT strftime('%Y-%m', issue_date) as month, COALESCE(SUM(total * COALESCE(exchange_rate, 1)), 0) as value
-       FROM invoices
-       WHERE status IN ('paid', 'complete') AND deleted_at IS NULL
-         AND issue_date >= date('now', '-12 months')
+      `SELECT strftime('%Y-%m', i.issue_date) as month, COALESCE(SUM(${KEPT_TOTAL} * COALESCE(i.exchange_rate, 1)), 0) as value
+       FROM invoices i
+       WHERE ${SETTLED} AND i.deleted_at IS NULL
+         AND i.issue_date >= date('now', '-12 months')
        GROUP BY month`,
     )
     .all() as { month: string; value: number }[];
   const outstandingPerMonth = db
     .query(
-      `SELECT strftime('%Y-%m', issue_date) as month, COALESCE(SUM((total - COALESCE(amount_paid, 0)) * COALESCE(exchange_rate, 1)), 0) as value
-       FROM invoices
-       WHERE status IN ('sent', 'partially_paid', 'overdue') AND deleted_at IS NULL
-         AND issue_date >= date('now', '-12 months')
+      `SELECT strftime('%Y-%m', i.issue_date) as month, COALESCE(SUM(${OPEN_AMOUNT} * COALESCE(i.exchange_rate, 1)), 0) as value
+       FROM invoices i
+       WHERE i.status IN ('sent', 'partially_paid', 'overdue') AND i.deleted_at IS NULL
+         AND i.issue_date >= date('now', '-12 months')
        GROUP BY month`,
     )
     .all() as { month: string; value: number }[];
@@ -118,7 +135,17 @@ export function getStats() {
     )
     .all() as { month: string; value: number }[];
 
+  const expensesPerMonth = db
+    .query(
+      `SELECT strftime('%Y-%m', expense_date) as month, COALESCE(SUM(total * COALESCE(exchange_rate, 1)), 0) as value
+       FROM expenses
+       WHERE expense_date >= date('now', '-12 months')
+       GROUP BY month`,
+    )
+    .all() as { month: string; value: number }[];
+
   const revenueSeries = densifyMonthly(revenuePerMonth);
+  const expensesSeries = densifyMonthly(expensesPerMonth);
   const outstandingSeries = densifyMonthly(outstandingPerMonth);
   const invoicesSeries = densifyMonthly(invoicesPerMonth);
   const customersSeries = densifyMonthly(customersPerMonth);
@@ -134,10 +161,12 @@ export function getStats() {
 
   return {
     base_currency: baseCurrency,
+    unrated_invoices: unratedInvoices(),
     total_revenue: revenue.total,
     total_outstanding: outstanding.total,
+    total_overdue: overdue.total,
     total_expenses: expenses.total,
-    net_income: revenue.total - expenses.total,
+    net_income: revenue.total + sumOf(cardFees.values()) - expenses.total,
     invoice_counts: Object.fromEntries(statusCounts.map((row) => [row.status, row.count])),
     total_invoices: statusCounts.reduce((sum, row) => sum + row.count, 0),
     total_credit_notes: creditNoteStats.count,
@@ -149,6 +178,11 @@ export function getStats() {
       total_outstanding: outstandingSeries.values,
       total_invoices: invoicesSeries.values,
       total_customers: customersSeries.values,
+      // Revenue and card fees less expenses per month, the way net income is counted.
+      net_income: revenueSeries.values.map(
+        (v, idx) =>
+          v + (cardFees.get(revenueSeries.keys[idx]) ?? 0) - (expensesSeries.values[idx] ?? 0),
+      ),
     },
     deltas: {
       total_revenue: deltaPct(r.current, r.previous),
@@ -161,11 +195,11 @@ export function getStats() {
 
 export function getRevenueChart(compareYoy = false) {
   const db = getDb();
-  // Include paid credit notes (negative totals subtract from revenue)
+  // Include settled credit notes (negative totals subtract from revenue)
   const rows = db
     .query(`
-    SELECT strftime('%Y-%m', issue_date) as month, COALESCE(SUM(total * COALESCE(exchange_rate, 1)), 0) as revenue
-    FROM invoices WHERE status IN ('paid', 'complete') AND deleted_at IS NULL AND issue_date >= date('now', '-12 months')
+    SELECT strftime('%Y-%m', i.issue_date) as month, COALESCE(SUM(${KEPT_TOTAL} * COALESCE(i.exchange_rate, 1)), 0) as revenue
+    FROM invoices i WHERE ${SETTLED} AND i.deleted_at IS NULL AND i.issue_date >= date('now', '-12 months')
     GROUP BY month ORDER BY month
   `)
     .all() as { month: string; revenue: number }[];
@@ -185,10 +219,10 @@ export function getRevenueChart(compareYoy = false) {
   // month to the same calendar month one year earlier.
   const prevRows = db
     .query(`
-    SELECT strftime('%Y-%m', issue_date) as month, COALESCE(SUM(total * COALESCE(exchange_rate, 1)), 0) as revenue
-    FROM invoices WHERE status IN ('paid', 'complete') AND deleted_at IS NULL
-      AND issue_date >= date('now', '-24 months')
-      AND issue_date < date('now', '-12 months')
+    SELECT strftime('%Y-%m', i.issue_date) as month, COALESCE(SUM(${KEPT_TOTAL} * COALESCE(i.exchange_rate, 1)), 0) as revenue
+    FROM invoices i WHERE ${SETTLED} AND i.deleted_at IS NULL
+      AND i.issue_date >= date('now', '-24 months')
+      AND i.issue_date < date('now', '-12 months')
     GROUP BY month
   `)
     .all() as { month: string; revenue: number }[];
@@ -201,18 +235,25 @@ export function getRevenueChart(compareYoy = false) {
   return series;
 }
 
+/**
+ * The customers who brought in the most revenue, counted as the stat strip and
+ * the chart count it: settled invoices, less what was written off or given for
+ * paying early and settled credit notes, in the base currency. invoice_count is
+ * every invoice the customer has, the list a click on the row opens.
+ */
 export function getTopCustomersByRevenue(limit = 5) {
   const db = getDb();
   return db
     .query(
       `SELECT c.id, c.name,
-              COUNT(i.id) as invoice_count,
-              COALESCE(SUM(i.amount_paid * COALESCE(i.exchange_rate, 1)), 0) as total_revenue
+              (SELECT COUNT(*) FROM invoices x
+                WHERE x.customer_id = c.id AND x.deleted_at IS NULL
+                  AND (x.type = 'invoice' OR x.type IS NULL)) as invoice_count,
+              COALESCE(SUM(${KEPT_TOTAL} * COALESCE(i.exchange_rate, 1)), 0) as total_revenue
        FROM customers c
        JOIN invoices i ON i.customer_id = c.id
        WHERE i.deleted_at IS NULL
-         AND (i.type = 'invoice' OR i.type IS NULL)
-         AND i.status IN ('paid', 'partially_paid')
+         AND ${SETTLED}
        GROUP BY c.id
        HAVING total_revenue > 0
        ORDER BY total_revenue DESC
@@ -221,15 +262,22 @@ export function getTopCustomersByRevenue(limit = 5) {
     .all(limit) as { id: string; name: string; invoice_count: number; total_revenue: number }[];
 }
 
+/**
+ * The five latest invoices by issue date (the date the table shows), newest
+ * entry first on the same day, with what the invoice list shows beside the
+ * number: published and viewed.
+ */
 export function getRecentInvoices() {
   const db = getDb();
-  return db
+  const rows = db
     .query(`
     SELECT i.id, i.invoice_number, i.status, i.total, i.issue_date, i.due_date, i.currency,
+           i.is_published, i.first_viewed_at, i.last_viewed_at, i.disputed_at,
            c.name as customer_name
     FROM invoices i LEFT JOIN customers c ON i.customer_id = c.id
     WHERE i.deleted_at IS NULL AND (i.type = 'invoice' OR i.type IS NULL)
-    ORDER BY i.created_at DESC LIMIT 5
+    ORDER BY i.issue_date DESC, i.created_at DESC LIMIT 5
   `)
-    .all();
+    .all() as { id: string }[];
+  return rows;
 }

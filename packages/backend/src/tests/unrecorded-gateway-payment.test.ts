@@ -109,12 +109,15 @@ function stripeWebhook(
         id: sessionId,
         metadata: invoiceId ? { invoice_id: invoiceId } : {},
         amount_total: Math.round(total * 100),
+        payment_status: "paid",
         currency: "usd",
         payment_intent: paymentIntent,
       },
     },
   };
-  setStripeClientResolver(async () => ({ webhooks: { constructEvent: () => event } }) as any);
+  setStripeClientResolver(
+    async () => ({ webhooks: { constructEventAsync: async () => event } }) as any,
+  );
   return stripeGateway.handleWebhook({
     rawBody: JSON.stringify(event),
     headers: { "stripe-signature": "t=1,v1=test" },

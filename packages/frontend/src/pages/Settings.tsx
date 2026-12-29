@@ -1,18 +1,47 @@
-import { Check, Download, Mail, Pencil, Plus, Save, Trash2, Upload, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Check, Download, Mail, Pencil, Plus, Trash2, Upload, X } from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
-import { api } from "@/api/client";
-import { hasSlot, Slot } from "@/components/layout/slot-registry";
+import { ApiError, api } from "@/api/client";
+import { ChoiceChips } from "@/components/invoice-form/ChoiceChips";
+import { taxLabel, taxName } from "@/components/invoice-form/types";
+import { CountrySlot, hasSlot, Slot } from "@/components/layout/slot-registry";
+import { CardFeeCard } from "@/components/settings/CardFeeCard";
+import { CustomFieldsCard } from "@/components/settings/CustomFieldsCard";
+import { EmailTemplates } from "@/components/settings/EmailTemplates";
+import { NumberPatternField } from "@/components/settings/NumberPatternField";
+import { PaymentConfirmationsCard } from "@/components/settings/PaymentConfirmationsCard";
+import { KeysBadge, SetupBlock } from "@/components/settings/PaymentSetup";
+import { PrintedTextField } from "@/components/settings/PrintedTextField";
+import { StatementScheduleCard } from "@/components/settings/StatementScheduleCard";
 import { ApiTokensCard } from "@/components/shared/ApiTokensCard";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
+import { CountryCombobox } from "@/components/shared/CountryCombobox";
+import { CurrencyCombobox } from "@/components/shared/CurrencyCombobox";
 import { DeviceSessionsCard } from "@/components/shared/DeviceSessionsCard";
+import { ExchangeRateDialog } from "@/components/shared/ExchangeRateDialog";
+import { FormDialog } from "@/components/shared/FormDialog";
 import { FormField } from "@/components/shared/FormField";
+import { MoneyInput } from "@/components/shared/MoneyInput";
 import { OutgoingWebhooksCard } from "@/components/shared/OutgoingWebhooksCard";
+import { OverflowTabsList } from "@/components/shared/OverflowTabsList";
 import { PaymentTermsPicker } from "@/components/shared/PaymentTermsPicker";
 import { ReminderRulesCard } from "@/components/shared/ReminderRulesCard";
+import { SepaSetupNotice } from "@/components/shared/SepaSetupNotice";
+import { TokenChips, type TokenTarget } from "@/components/shared/TokenChips";
+import { UnsavedChangesBar } from "@/components/shared/UnsavedChangesBar";
+import { UnsavedChangesPrompt } from "@/components/shared/UnsavedChangesPrompt";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -21,17 +50,30 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { NativeSelect } from "@/components/ui/native-select";
 import { NumberInput } from "@/components/ui/number-input";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
-import { type Language, languages, useTranslation } from "@/i18n";
-import { CURRENCIES } from "@/lib/constants";
-import { COUNTRIES } from "@/lib/countries";
+import { useChooseLanguage } from "@/hooks/use-account-language";
+import { required, useFormValidation } from "@/hooks/use-form-validation";
+import { BUILT_IN_PALETTE, PALETTES, parsePalette, setInstallPalette } from "@/hooks/use-palette";
+import { useDirty } from "@/hooks/use-unsaved-changes";
+import { createT, type Language, languages, useTranslation } from "@/i18n";
+import { addressFromFields, bankFromFields, STATE_COUNTRIES } from "@/lib/company-details";
+import { taxIdOf } from "@/lib/country-taxes";
+import { MAX_CC, parseAddressList } from "@/lib/email-list";
 import { formatApiError } from "@/lib/format-api-error";
-import { moneyDecimals, safeLocale } from "@/lib/utils";
+import { DISTANCE_UNITS } from "@/lib/mileage";
+import { defaultQuoteValidityDays, QUOTE_VALIDITY_DAYS } from "@/lib/quote-validity";
+import { REGION_PRESETS, regionOptions } from "@/lib/region-presets";
+import { isOwner } from "@/lib/roles";
+import { formatNumber, moneyDecimals } from "@/lib/utils";
 import ProductSettings from "@/pages/ProductSettings";
 import { getSettingsTabs } from "@/pages/settings-tab-registry";
 import Templates from "@/pages/Templates";
+import { useAuthStore } from "@/stores/auth.store";
 import { useSettingsStore } from "@/stores/settings.store";
 import { extractColors } from "@/utils/color-extractor";
 
@@ -41,21 +83,6 @@ function isLightColor(hex: string): boolean {
   const g = parseInt(c.substring(2, 4), 16);
   const b = parseInt(c.substring(4, 6), 16);
   return r * 0.299 + g * 0.587 + b * 0.114 > 160;
-}
-
-function previewNumberPattern(pattern: string): string {
-  if (!pattern) return "";
-  const now = new Date();
-  let result = pattern;
-  result = result.replace("{YYYY}", String(now.getFullYear()));
-  result = result.replace("{YY}", String(now.getFullYear()).slice(-2));
-  result = result.replace("{MM}", String(now.getMonth() + 1).padStart(2, "0"));
-  result = result.replace("{DD}", String(now.getDate()).padStart(2, "0"));
-  result = result.replace(/\{SEQ(\d*)\}/, (_, pad: string) =>
-    pad ? "1".padStart(parseInt(pad, 10), "0") : "1",
-  );
-  result = result.replace("{RAND4}", String(Math.floor(Math.random() * 10000)).padStart(4, "0"));
-  return result;
 }
 
 const BASE_SETTINGS_TABS = [
@@ -69,16 +96,61 @@ const BASE_SETTINGS_TABS = [
   "products",
   "templates",
   "api",
+  "data",
 ] as const;
 type SettingsTab = string; // Validated dynamically via the tab registry + base set.
 
-function isSettingsTab(value: string | undefined, extraTabs: string[] = []): value is SettingsTab {
+/** Backups, restore and wipe: the owners' tab. Admins see the rest. */
+const OWNER_TABS = ["data"];
+
+function isSettingsTab(
+  value: string | undefined,
+  extraTabs: string[] = [],
+  owner = true,
+): value is SettingsTab {
   if (!value) return false;
+  if (!owner && OWNER_TABS.includes(value)) return false;
   return (BASE_SETTINGS_TABS as readonly string[]).includes(value) || extraTabs.includes(value);
 }
 
+/** The registered tabs this user sees: owners all of them, Admins those
+ *  registered for Admins too. */
+function registeredTabs(owner: boolean) {
+  return getSettingsTabs().filter((spec) => owner || spec.forAdmins);
+}
+
+interface TaxFormState {
+  name: string;
+  rate: string;
+  description: string;
+  category_code: string;
+  /** Your registration number for the tax, such as a GST or QST number. */
+  vendor_tax_id: string;
+  /** A tax with its own rate, or one that combines others (such as GST + QST). */
+  kind: "single" | "combined";
+  component_ids: string[];
+}
+
+type TaxCheckFields = Pick<TaxFormState, "name" | "rate" | "kind" | "component_ids">;
+
+const emptyTaxForm: TaxFormState = {
+  name: "",
+  rate: "",
+  description: "",
+  category_code: "S",
+  vendor_tax_id: "",
+  kind: "single",
+  component_ids: [],
+};
+
+/** A combined tax's rate: the sum of its taxes' rates, as the server works it out. */
+function combinedTaxRate(components: { rate: number }[]): number {
+  return Math.round(components.reduce((sum, c) => sum + c.rate, 0) * 1e6) / 1e6;
+}
+
 export default function Settings() {
-  const { language, setLanguage, t } = useTranslation();
+  const { language, t } = useTranslation();
+  const chooseLanguage = useChooseLanguage();
   const navigate = useNavigate();
   const location = useLocation();
   const { tab: tabParam } = useParams<{ tab: string }>();
@@ -86,34 +158,94 @@ export default function Settings() {
   const isTemplateSubRoute = location.pathname.startsWith("/settings/templates/");
   // Detect /settings/plugins/:pluginId so the tab resolves to plugins.
   const isPluginSubRoute = location.pathname.startsWith("/settings/plugins/");
+  const owner = useAuthStore((s) => isOwner(s.user));
   // Registered at bootstrap (before first render), so reading once is safe.
-  const extraTabs = useMemo(() => getSettingsTabs().map((t) => t.id), []);
+  const extraTabs = useMemo(() => registeredTabs(owner).map((t) => t.id), [owner]);
   const tab: SettingsTab = isTemplateSubRoute
     ? "templates"
     : isPluginSubRoute
       ? "plugins"
-      : isSettingsTab(tabParam, extraTabs)
+      : isSettingsTab(tabParam, extraTabs, owner)
         ? (tabParam as SettingsTab)
         : "general";
+  const pricesTaxId = useId();
   const [settings, setSettings] = useState<Record<string, string>>({});
-  const [pendingLanguage, setPendingLanguage] = useState<Language>(language);
+  const isDemo = settings.demo_mode === "true";
+  // The settings as last loaded or saved: the save bar shows when they differ.
+  const [saved, setSaved] = useState<Record<string, string>>({});
+  // Picked here and not saved yet; null follows the language of the app.
+  const [pendingLanguage, setPendingLanguage] = useState<Language | null>(null);
   const [loading, setLoading] = useState(false);
+  const [reportingRateOpen, setReportingRateOpen] = useState(false);
   const [emailError, setEmailError] = useState("");
+  const [bccError, setBccError] = useState("");
   const [logoColors, setLogoColors] = useState<string[]>([]);
   const [taxDefs, setTaxDefs] = useState<any[]>([]);
   const [taxDialogOpen, setTaxDialogOpen] = useState(false);
   const [editingTax, setEditingTax] = useState<any | null>(null);
-  const [taxForm, setTaxForm] = useState({
-    name: "",
-    rate: "",
-    description: "",
-    category_code: "S",
+  const [taxForm, setTaxForm] = useState<TaxFormState>(emptyTaxForm);
+  const { dirty: taxDirty, markSaved: markTaxSaved } = useDirty(taxForm);
+  // A combined tax (such as GST + QST) has no rate of its own: it is the sum
+  // of the taxes it combines.
+  const taxCheck = useFormValidation<TaxCheckFields>({
+    name: [required(t("validation.required", { field: t("settings.tax_name") }))],
+    rate: [
+      (value, form) =>
+        form.kind === "single" ? required(t("settings.tax_rate_required"))(value) : undefined,
+    ],
+    component_ids: [
+      (value, form) =>
+        form.kind === "combined" && value.length < 2
+          ? t("settings.tax_components_required")
+          : undefined,
+    ],
   });
+  const taxCheckFields = (form: TaxFormState): TaxCheckFields => ({
+    name: form.name.trim(),
+    rate: form.rate,
+    kind: form.kind,
+    component_ids: form.component_ids,
+  });
+  const updateTaxForm = (next: TaxFormState, field?: keyof TaxCheckFields) => {
+    setTaxForm(next);
+    if (field) taxCheck.onChange(field, taxCheckFields(next));
+  };
+  const setTaxField = (
+    field: "name" | "rate" | "description" | "category_code" | "vendor_tax_id",
+    value: string,
+  ) => {
+    updateTaxForm(
+      { ...taxForm, [field]: value },
+      field === "name" || field === "rate" ? field : undefined,
+    );
+  };
+  const toggleTaxComponent = (id: string, on: boolean) => {
+    const ids = taxForm.component_ids.filter((c) => c !== id);
+    updateTaxForm({ ...taxForm, component_ids: on ? [...ids, id] : ids }, "component_ids");
+  };
   const [deletingTaxId, setDeletingTaxId] = useState<string | null>(null);
   const [taxLoading, setTaxLoading] = useState(false);
+  const taxKindId = useId();
+  // A combined tax is made of taxes with a rate of their own (above 0, which
+  // would add nothing).
+  const componentChoices = taxDefs.filter(
+    (td) =>
+      !(td.components?.length > 1) &&
+      td.id !== editingTax?.id &&
+      (td.rate > 0 || taxForm.component_ids.includes(td.id)),
+  );
+  const chosenComponents = taxForm.component_ids
+    .map((id) => componentChoices.find((td) => td.id === id))
+    .filter((td) => !!td);
+  const taxIsComponent =
+    !!editingTax &&
+    taxDefs.some((td) => td.components?.some((c: { id: string }) => c.id === editingTax.id));
 
   useEffect(() => {
-    api.getSettings().then((r) => setSettings(r.data));
+    api.getSettings().then((r) => {
+      setSettings(r.data);
+      setSaved(r.data);
+    });
     api.listTaxDefinitions().then((r) => setTaxDefs(r.data));
   }, []);
 
@@ -134,35 +266,77 @@ export default function Settings() {
   useEffect(() => {
     if (
       tabParam &&
-      !isSettingsTab(tabParam, extraTabs) &&
+      !isSettingsTab(tabParam, extraTabs, owner) &&
       !isTemplateSubRoute &&
       !isPluginSubRoute
     ) {
       navigate("/settings/general", { replace: true });
     }
-  }, [tabParam, navigate, isTemplateSubRoute, isPluginSubRoute, extraTabs]);
+  }, [tabParam, navigate, isTemplateSubRoute, isPluginSubRoute, extraTabs, owner]);
 
-  const handleSave = async () => {
+  // Until it is saved, reports are still in the currency from before.
+  const reportsIn = (from: Record<string, string>) => from.base_currency || from.currency || "USD";
+
+  /** `reportingRate` answers the question that a new reporting currency brings up. */
+  const handleSave = async (reportingRate?: number) => {
     const email = settings.company_email || "";
     if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      setEmailError("Invalid email address");
+      setEmailError(t("users.email_invalid"));
       return;
     }
     setEmailError("");
     setLoading(true);
     try {
-      const res = await api.updateSettings(settings);
-      setSettings(res.data);
-      await useSettingsStore.getState().fetchSettings();
-      if (pendingLanguage !== language) {
-        setLanguage(pendingLanguage);
+      // "Next number" goes along only when changed here: sent back as loaded,
+      // it could hold a sequence another document has taken since.
+      const payload = { ...settings };
+      for (const key of [
+        "invoice_number_next",
+        "quote_number_next",
+        "proforma_number_next",
+        "credit_note_number_next",
+      ]) {
+        if ((payload[key] ?? "") === (saved[key] ?? "")) delete payload[key];
       }
-      toast.success(t("settings.settings_saved"));
+      if (reportingRate) payload.base_currency_rate = String(reportingRate);
+      const res = await api.updateSettings(payload);
+      setSettings(res.data);
+      setSaved(res.data);
+      // The default tax is a mark on the rates, which the table shows.
+      if ((res.data.default_tax_id ?? "") !== (saved.default_tax_id ?? "")) {
+        api.listTaxDefinitions().then((r) => setTaxDefs(r.data));
+      }
+      // Show a new install-wide theme right away instead of on the next load.
+      setInstallPalette(res.data.default_palette);
+      await useSettingsStore.getState().fetchSettings();
+      if (pendingLanguage) {
+        await chooseLanguage(pendingLanguage);
+        setPendingLanguage(null);
+      }
+      // `t` still speaks the language from before.
+      toast.success(createT(pendingLanguage ?? language)("settings.settings_saved"));
     } catch (err: unknown) {
+      if (reportingRate) throw err;
+      if (err instanceof ApiError && err.code === "BASE_CURRENCY_RATE_MISSING") {
+        setReportingRateOpen(true);
+        return;
+      }
       toast.error(formatApiError(err, t));
     } finally {
       setLoading(false);
     }
+  };
+
+  const dirty =
+    (pendingLanguage !== null && pendingLanguage !== language) ||
+    Object.keys({ ...saved, ...settings }).some(
+      (key) => (settings[key] ?? "") !== (saved[key] ?? ""),
+    );
+
+  const handleDiscard = () => {
+    setSettings(saved);
+    setPendingLanguage(null);
+    setEmailError("");
   };
 
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -170,7 +344,9 @@ export default function Settings() {
     if (!file) return;
     try {
       const res = await api.uploadLogo(file);
-      setSettings({ ...settings, company_logo: res.data.logo });
+      // The upload is stored right away, so it is not an unsaved change.
+      setSettings((s) => ({ ...s, company_logo: res.data.logo }));
+      setSaved((s) => ({ ...s, company_logo: res.data.logo }));
       toast.success(t("settings.logo_uploaded"));
     } catch (err: unknown) {
       toast.error(formatApiError(err, t));
@@ -182,11 +358,12 @@ export default function Settings() {
     if (!file) return;
     try {
       const res = await api.uploadWatermark(file);
-      setSettings({
-        ...settings,
+      setSettings((s) => ({
+        ...s,
         watermark_image: res.data.watermark,
-        watermark_enabled: settings.watermark_enabled || "true",
-      });
+        watermark_enabled: s.watermark_enabled || "true",
+      }));
+      setSaved((s) => ({ ...s, watermark_image: res.data.watermark }));
       toast.success(t("settings.watermark_uploaded"));
     } catch (err: unknown) {
       toast.error(formatApiError(err, t));
@@ -195,6 +372,51 @@ export default function Settings() {
 
   const set = (key: string) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
     setSettings({ ...settings, [key]: e.target.value });
+
+  // Fields that take tokens from a chip row: the number patterns.
+  const invoicePatternRef = useRef<HTMLInputElement>(null);
+  const quotePatternRef = useRef<HTMLInputElement>(null);
+  const proformaPatternRef = useRef<HTMLInputElement>(null);
+  const creditPatternRef = useRef<HTMLInputElement>(null);
+  const tokenTarget = (key: string, ref: TokenTarget["ref"]): TokenTarget => ({
+    ref,
+    value: settings[key] || "",
+    onChange: (value) => setSettings((s) => ({ ...s, [key]: value })),
+  });
+  const patternTokens = [
+    { token: "{YYYY}", description: t("settings.token_year") },
+    { token: "{YY}", description: t("settings.token_short_year") },
+    { token: "{MM}", description: t("settings.token_month") },
+    { token: "{DD}", description: t("settings.token_day") },
+    { token: "{SEQ4}", description: t("settings.token_seq4") },
+    { token: "{SEQ}", description: t("settings.token_seq") },
+    { token: "{RAND4}", description: t("settings.token_rand4") },
+    { token: "{CUSTOMER}", description: t("settings.token_customer") },
+  ];
+  const stripeConfigured = settings.stripe_configured === "true";
+  const paypalConfigured = settings.paypal_configured === "true";
+  // An overlay that fills the settings-payments slot holds the gateway keys
+  // itself, so the notes about environment variables don't apply there.
+  const overlayPayments = hasSlot("settings-payments");
+  // Where payment providers send their webhooks: the public address if set.
+  const webhookBase = (settings.public_url || window.location.origin).replace(/\/+$/, "");
+  // The one-click periods, plus a stored period they don't include.
+  const storedValidity = defaultQuoteValidityDays(settings.default_quote_validity_days);
+  const quoteValidityChoices: number[] =
+    storedValidity === null || (QUOTE_VALIDITY_DAYS as readonly number[]).includes(storedValidity)
+      ? [...QUOTE_VALIDITY_DAYS]
+      : [...QUOTE_VALIDITY_DAYS, storedValidity].sort((a, b) => a - b);
+
+  const regions = useMemo(
+    () => regionOptions(language, settings.locale),
+    [language, settings.locale],
+  );
+
+  // A state or province only where addresses carry one, or where one is set.
+  const showState =
+    STATE_COUNTRIES.has((settings.company_country || "").toUpperCase()) || !!settings.company_state;
+
+  const taxId = taxIdOf((settings.company_country || "").toUpperCase());
 
   const [demoBusy, setDemoBusy] = useState<"sample" | "reset" | null>(null);
   const [demoResetConfirmOpen, setDemoResetConfirmOpen] = useState(false);
@@ -242,14 +464,22 @@ export default function Settings() {
     setRestoreConfirmOpen(false);
     setRestoreBusy(true);
     try {
-      const formData = new FormData();
-      formData.append("backup", restoreFile);
+      // The file as the body itself: the server writes it to disk as it
+      // arrives, where a form would be held in memory whole.
       const res = await fetch(api.restoreUrl(), {
         method: "POST",
-        headers: { Authorization: `Bearer ${api.getAuthToken() ?? ""}` },
+        headers: {
+          Authorization: `Bearer ${api.getAuthToken() ?? ""}`,
+          "Content-Type": "application/octet-stream",
+        },
         credentials: "include",
-        body: formData,
+        body: restoreFile,
       });
+      // A proxy in front with a lower limit answers with a page of its own.
+      if (res.status === 413) {
+        toast.error(t("settings.restore_too_large"));
+        return;
+      }
       const body = (await res.json()) as { success: boolean; error?: string };
       if (!res.ok || !body.success) {
         toast.error(body.error || t("settings.restore_error"));
@@ -297,32 +527,48 @@ export default function Settings() {
 
   const openAddTax = () => {
     setEditingTax(null);
-    setTaxForm({ name: "", rate: "", description: "", category_code: "S" });
+    const initial = emptyTaxForm;
+    setTaxForm(initial);
+    markTaxSaved(initial);
+    taxCheck.clearErrors();
     setTaxDialogOpen(true);
   };
 
   const openEditTax = (tax: any) => {
     setEditingTax(tax);
-    setTaxForm({
+    const components: { id: string }[] = tax.components ?? [];
+    const initial: TaxFormState = {
       name: tax.name,
       rate: String(tax.rate),
       description: tax.description || "",
       // "AA" was an old preset value; EN 16931 has no such category.
       category_code: !tax.category_code || tax.category_code === "AA" ? "S" : tax.category_code,
-    });
+      vendor_tax_id: tax.vendor_tax_id || "",
+      kind: components.length > 1 ? "combined" : "single",
+      component_ids: components.map((c) => c.id),
+    };
+    setTaxForm(initial);
+    markTaxSaved(initial);
+    taxCheck.clearErrors();
     setTaxDialogOpen(true);
   };
 
   const handleSaveTax = async () => {
-    if (!taxForm.name.trim()) return;
+    if (!taxCheck.validateAll(taxCheckFields(taxForm))) return;
     setTaxLoading(true);
     try {
+      const combined = taxForm.kind === "combined";
       const payload = {
-        name: taxForm.name,
-        rate: parseFloat(taxForm.rate) || 0,
+        name: taxForm.name.trim(),
+        // A combined tax's rate is the sum of its taxes, worked out by the server.
+        rate: combined ? undefined : parseFloat(taxForm.rate) || 0,
+        // [] turns a combined tax back into one with its own rate.
+        component_ids: combined ? taxForm.component_ids : [],
         description: taxForm.description || undefined,
         // Always sent: the API stores "S" when it is missing.
         category_code: taxForm.category_code,
+        // A combined tax prints the numbers of its taxes, so it keeps none.
+        vendor_tax_id: combined ? "" : taxForm.vendor_tax_id.trim(),
       };
       if (editingTax) {
         await api.updateTaxDefinition(editingTax.id, payload);
@@ -347,6 +593,11 @@ export default function Settings() {
     try {
       await api.deleteTaxDefinition(deletingTaxId);
       toast.success(t("settings.tax_deleted"));
+      // A deleted default leaves none, also when it was only picked.
+      const gone = (s: Record<string, string>) =>
+        s.default_tax_id === deletingTaxId ? { ...s, default_tax_id: "" } : s;
+      setSettings(gone);
+      setSaved(gone);
       const r = await api.listTaxDefinitions();
       setTaxDefs(r.data);
     } catch (err: unknown) {
@@ -358,29 +609,39 @@ export default function Settings() {
   };
 
   return (
-    <div className="space-y-6">
-      <h1 className="text-2xl font-bold tracking-tight">{t("settings.title")}</h1>
+    <div className="flex min-h-full flex-col gap-6">
+      <h1 className="text-[22px] leading-[30px] font-semibold tracking-[-0.01em]">
+        {t("settings.title")}
+      </h1>
 
-      <Tabs value={tab} onValueChange={(v) => navigate(`/settings/${v}`)}>
-        <TabsList>
-          <TabsTrigger value="general">{t("settings.tab_general")}</TabsTrigger>
-          <TabsTrigger value="business">{t("settings.tab_business")}</TabsTrigger>
-          <TabsTrigger value="invoicing">{t("settings.tab_invoicing")}</TabsTrigger>
-          <TabsTrigger value="tax">{t("settings.tab_tax")}</TabsTrigger>
-          <TabsTrigger value="email">{t("settings.tab_email")}</TabsTrigger>
-          <TabsTrigger value="payments">{t("settings.tab_payments")}</TabsTrigger>
-          <TabsTrigger value="reminders">{t("settings.tab_reminders")}</TabsTrigger>
-          <TabsTrigger value="products">{t("settings.tab_products")}</TabsTrigger>
-          <TabsTrigger value="templates">{t("settings.tab_templates")}</TabsTrigger>
-          <TabsTrigger value="api">{t("settings.tab_api")}</TabsTrigger>
-          {getSettingsTabs()
-            .filter((tab) => !(tab.hidden?.() ?? false))
-            .map((tab) => (
-              <TabsTrigger key={tab.id} value={tab.id}>
-                {t(tab.label)}
-              </TabsTrigger>
-            ))}
-        </TabsList>
+      {/* The margin keeps the last row clear of the feedback button, which moves up above the bar. */}
+      <Tabs
+        value={tab}
+        onValueChange={(v) => navigate(`/settings/${v}`)}
+        className={dirty ? "md:mb-12" : undefined}
+      >
+        {/* One row at every width: tabs that don't fit go into a "More" menu. */}
+        <OverflowTabsList
+          value={tab}
+          onValueChange={(v) => navigate(`/settings/${v}`)}
+          moreLabel={t("common.more")}
+          tabs={[
+            { value: "general", label: t("settings.tab_general") },
+            { value: "business", label: t("settings.tab_business") },
+            { value: "invoicing", label: t("settings.tab_invoicing") },
+            { value: "tax", label: t("settings.tab_tax") },
+            { value: "email", label: t("settings.tab_email") },
+            { value: "payments", label: t("settings.tab_payments") },
+            { value: "reminders", label: t("settings.tab_reminders") },
+            { value: "products", label: t("settings.tab_products") },
+            { value: "templates", label: t("settings.tab_templates") },
+            { value: "api", label: t("settings.tab_api") },
+            ...(owner ? [{ value: "data", label: t("settings.tab_data") }] : []),
+            ...registeredTabs(owner)
+              .filter((tab) => !(tab.hidden?.() ?? false))
+              .map((tab) => ({ value: tab.id, label: t(tab.label) })),
+          ]}
+        />
 
         <TabsContent value="general" className="max-w-3xl">
           <Card className="mt-4">
@@ -389,117 +650,96 @@ export default function Settings() {
             </CardHeader>
             <CardContent className="space-y-4">
               <FormField label={t("settings.language")} hint={t("settings.language_hint")}>
-                <select
-                  value={pendingLanguage}
+                <NativeSelect
+                  value={pendingLanguage ?? language}
                   onChange={(e) => setPendingLanguage(e.target.value as Language)}
-                  className="form-select"
                 >
                   {(Object.entries(languages) as [Language, string][]).map(([code, name]) => (
                     <option key={code} value={code}>
                       {name}
                     </option>
                   ))}
-                </select>
+                </NativeSelect>
               </FormField>
-              <div className="grid grid-cols-2 gap-4">
-                <FormField label={t("settings.currency")}>
-                  <select
-                    value={settings.currency || "USD"}
-                    onChange={(e) => setSettings({ ...settings, currency: e.target.value })}
-                    className="form-select"
-                  >
-                    {CURRENCIES.map(({ code }) => (
-                      <option key={code} value={code}>
-                        {code}
-                      </option>
-                    ))}
-                  </select>
-                </FormField>
-                <FormField label={t("settings.locale")} hint={t("settings.locale_hint")}>
-                  <Input
-                    value={settings.locale || ""}
-                    onChange={set("locale")}
-                    placeholder="en-US"
-                  />
-                </FormField>
-              </div>
-              <div className="grid grid-cols-2 gap-4">
-                <FormField
-                  label={t("settings.base_currency")}
-                  hint={t("settings.base_currency_hint")}
+              <FormField
+                label={t("settings.default_theme")}
+                hint={t("settings.default_theme_hint")}
+              >
+                <NativeSelect
+                  value={parsePalette(settings.default_palette) ?? BUILT_IN_PALETTE}
+                  onChange={(e) => setSettings({ ...settings, default_palette: e.target.value })}
                 >
-                  <select
-                    value={settings.base_currency || settings.currency || "USD"}
-                    onChange={(e) => setSettings({ ...settings, base_currency: e.target.value })}
-                    className="form-select"
-                  >
-                    {CURRENCIES.map(({ code }) => (
-                      <option key={code} value={code}>
-                        {code}
-                      </option>
-                    ))}
-                  </select>
-                </FormField>
-                <FormField
-                  label={t("settings.auto_fetch_rates")}
-                  hint={t("settings.auto_fetch_rates_hint")}
+                  {PALETTES.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {t(p.labelKey)}
+                    </option>
+                  ))}
+                </NativeSelect>
+              </FormField>
+            </CardContent>
+          </Card>
+
+          <Card className="mt-4">
+            <CardHeader>
+              <CardTitle className="text-sm">{t("settings.region_section")}</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <FormField label={t("settings.locale")} hint={t("settings.locale_hint")}>
+                <NativeSelect
+                  value={settings.locale || "en-US"}
+                  onChange={(e) => {
+                    const preset = REGION_PRESETS[e.target.value];
+                    setSettings({
+                      ...settings,
+                      locale: e.target.value,
+                      ...(preset?.date ? { date_format: preset.date } : {}),
+                      ...(preset?.number ? { number_format: preset.number } : {}),
+                    });
+                  }}
                 >
-                  <label className="flex items-center gap-2 h-9">
-                    <input
-                      type="checkbox"
-                      checked={settings.exchange_rate_auto_fetch === "true"}
-                      onChange={(e) =>
-                        setSettings({
-                          ...settings,
-                          exchange_rate_auto_fetch: e.target.checked ? "true" : "false",
-                        })
-                      }
-                      className="rounded"
-                    />
-                    <span className="text-sm text-muted-foreground">
-                      {t("settings.auto_fetch_rates_label")}
-                    </span>
-                  </label>
-                </FormField>
-              </div>
-              <div className="grid grid-cols-2 gap-4">
+                  {regions.map((region) => (
+                    <option key={region.code} value={region.code}>
+                      {region.name}
+                    </option>
+                  ))}
+                </NativeSelect>
+              </FormField>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <FormField label={t("settings.date_format")}>
-                  <select
+                  <NativeSelect
                     value={settings.date_format || "YYYY-MM-DD"}
                     onChange={(e) => setSettings({ ...settings, date_format: e.target.value })}
-                    className="form-select"
                   >
                     <option value="YYYY-MM-DD">YYYY-MM-DD (2026-12-31)</option>
                     <option value="DD.MM.YYYY">DD.MM.YYYY (31.12.2026)</option>
                     <option value="DD/MM/YYYY">DD/MM/YYYY (31/12/2026)</option>
+                    <option value="DD-MM-YYYY">DD-MM-YYYY (31-12-2026)</option>
                     <option value="MM/DD/YYYY">MM/DD/YYYY (12/31/2026)</option>
-                  </select>
+                  </NativeSelect>
                 </FormField>
                 <FormField label={t("settings.number_format")}>
-                  <select
+                  <NativeSelect
                     value={settings.number_format || "1,000.00"}
                     onChange={(e) => setSettings({ ...settings, number_format: e.target.value })}
-                    className="form-select"
                   >
-                    <option value="1,000.00">1,000.00 (US/UK)</option>
-                    <option value="1.000,00">1.000,00 (EU)</option>
-                    <option value="1 000,00">1 000,00 (FR)</option>
-                  </select>
+                    <option value="1,000.00">1,000.00</option>
+                    <option value="1.000,00">1.000,00</option>
+                    <option value="1 000,00">1 000,00</option>
+                  </NativeSelect>
                 </FormField>
               </div>
               <FormField
                 label={t("settings.fiscal_year_start")}
                 hint={t("settings.fiscal_year_start_hint")}
               >
-                <select
+                <NativeSelect
                   value={settings.fiscal_year_start_month || "1"}
                   onChange={(e) =>
                     setSettings({ ...settings, fiscal_year_start_month: e.target.value })
                   }
-                  className="form-select"
                 >
                   {Array.from({ length: 12 }, (_, i) => {
-                    const monthName = new Intl.DateTimeFormat(safeLocale(settings.locale), {
+                    const monthName = new Intl.DateTimeFormat(language, {
                       month: "long",
                     }).format(new Date(2000, i, 1));
                     return (
@@ -508,39 +748,120 @@ export default function Settings() {
                       </option>
                     );
                   })}
-                </select>
+                </NativeSelect>
               </FormField>
             </CardContent>
           </Card>
 
           <Card className="mt-4">
             <CardHeader>
-              <CardTitle className="text-sm">{t("settings.data_backup")}</CardTitle>
+              <CardTitle className="text-sm">{t("settings.currencies_section")}</CardTitle>
             </CardHeader>
-            <CardContent>
-              <p className="text-sm text-muted-foreground mb-4">
-                {t("settings.backup_description")}
-              </p>
-              <div className="flex flex-wrap gap-2">
-                <Button variant="outline" onClick={() => window.open(api.backupUrl(), "_blank")}>
-                  <Download className="h-4 w-4 mr-2" /> {t("settings.download_backup_json")}
-                </Button>
-                <Button
-                  variant="outline"
-                  onClick={() => window.open(api.sqliteBackupUrl(), "_blank")}
+            <CardContent className="space-y-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <FormField label={t("settings.currency")} hint={t("settings.currency_hint")}>
+                  <CurrencyCombobox
+                    value={settings.currency || "USD"}
+                    onChange={(code) => setSettings({ ...settings, currency: code })}
+                  />
+                </FormField>
+                <FormField
+                  label={t("settings.base_currency")}
+                  hint={t("settings.base_currency_hint")}
                 >
-                  <Download className="h-4 w-4 mr-2" /> {t("settings.download_backup_sqlite")}
-                </Button>
+                  <CurrencyCombobox
+                    value={settings.base_currency || settings.currency || "USD"}
+                    onChange={(code) => setSettings({ ...settings, base_currency: code })}
+                  />
+                </FormField>
               </div>
-              <p className="text-xs text-muted-foreground mt-3">
-                {t("settings.backup_format_hint")}
-              </p>
+              <FormField
+                label={t("settings.auto_fetch_rates")}
+                hint={t("settings.auto_fetch_rates_hint")}
+                group
+              >
+                <label className="flex items-center gap-2">
+                  <Checkbox
+                    checked={settings.exchange_rate_auto_fetch === "true"}
+                    onCheckedChange={(checked) =>
+                      setSettings({
+                        ...settings,
+                        exchange_rate_auto_fetch: checked ? "true" : "false",
+                      })
+                    }
+                  />
+                  <span className="text-sm text-muted-foreground">
+                    {t("settings.auto_fetch_rates_label")}
+                  </span>
+                </label>
+              </FormField>
             </CardContent>
           </Card>
 
-          {/* A deployment can disable restore and wipe; the backend then refuses them. */}
-          {settings.destructive_db_ops !== "false" && (
-            <>
+          <Card className="mt-4">
+            <CardHeader>
+              <CardTitle className="text-sm">{t("settings.mileage")}</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-2">
+              <div className="grid grid-cols-2 gap-4">
+                <FormField label={t("settings.mileage_rate")}>
+                  <MoneyInput
+                    currency={settings.currency}
+                    value={settings.mileage_rate || ""}
+                    min={0}
+                    maxDecimals={4}
+                    onEmpty={() => setSettings({ ...settings, mileage_rate: "" })}
+                    onValueChange={(v) => setSettings({ ...settings, mileage_rate: String(v) })}
+                  />
+                </FormField>
+                <FormField label={t("settings.mileage_unit")}>
+                  <NativeSelect
+                    value={settings.mileage_unit || "km"}
+                    onChange={(e) => setSettings({ ...settings, mileage_unit: e.target.value })}
+                  >
+                    {DISTANCE_UNITS.map((unit) => (
+                      <option key={unit} value={unit}>
+                        {unit}
+                      </option>
+                    ))}
+                  </NativeSelect>
+                </FormField>
+              </div>
+              <p className="text-xs text-muted-foreground">{t("settings.mileage_hint")}</p>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        {/* Backups, restore and wipe stay with owners. */}
+        {owner && (
+          <TabsContent value="data" className="max-w-3xl">
+            <Card className="mt-4">
+              <CardHeader>
+                <CardTitle className="text-sm">{t("settings.data_backup")}</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground mb-4">
+                  {t("settings.backup_description")}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <Button variant="outline" onClick={() => window.open(api.backupUrl(), "_blank")}>
+                    <Download className="h-4 w-4 mr-2" /> {t("settings.download_backup_json")}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    onClick={() => window.open(api.sqliteBackupUrl(), "_blank")}
+                  >
+                    <Download className="h-4 w-4 mr-2" /> {t("settings.download_backup_sqlite")}
+                  </Button>
+                </div>
+                <p className="text-xs text-muted-foreground mt-3">
+                  {t("settings.backup_format_hint")}
+                </p>
+              </CardContent>
+            </Card>
+
+            {/* A deployment can disable restore and wipe, and a demo takes no files; the backend then refuses them. */}
+            {settings.destructive_db_ops !== "false" && !isDemo && (
               <Card className="mt-4">
                 <CardHeader>
                   <CardTitle className="text-sm">{t("settings.restore_section")}</CardTitle>
@@ -572,7 +893,45 @@ export default function Settings() {
                   </div>
                 </CardContent>
               </Card>
+            )}
 
+            <Card className="mt-4">
+              <CardHeader>
+                <CardTitle className="text-sm">{t("settings.demo_section")}</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div>
+                  <p className="text-sm text-muted-foreground mb-2">
+                    {t("settings.sample_data_description")}
+                  </p>
+                  <Button
+                    variant="outline"
+                    onClick={handleSeedSampleData}
+                    disabled={demoBusy !== null}
+                  >
+                    {demoBusy === "sample"
+                      ? t("settings.sample_data_loading")
+                      : t("settings.load_sample_data")}
+                  </Button>
+                </div>
+                {isDemo && (
+                  <div className="pt-4 border-t">
+                    <p className="text-sm text-muted-foreground mb-2">
+                      {t("settings.demo_reset_description")}
+                    </p>
+                    <Button
+                      variant="destructive"
+                      onClick={() => setDemoResetConfirmOpen(true)}
+                      disabled={demoBusy !== null}
+                    >
+                      {t("settings.reset_demo")}
+                    </Button>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+
+            {settings.destructive_db_ops !== "false" && (
               <Card className="mt-4 border-destructive/50">
                 <CardHeader>
                   <CardTitle className="text-sm">{t("settings.wipe_section")}</CardTitle>
@@ -590,105 +949,69 @@ export default function Settings() {
                   </Button>
                 </CardContent>
               </Card>
-            </>
-          )}
+            )}
 
-          <Card className="mt-4">
-            <CardHeader>
-              <CardTitle className="text-sm">{t("settings.demo_section")}</CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div>
-                <p className="text-sm text-muted-foreground mb-2">
-                  {t("settings.sample_data_description")}
-                </p>
-                <Button
-                  variant="outline"
-                  onClick={handleSeedSampleData}
-                  disabled={demoBusy !== null}
-                >
-                  {demoBusy === "sample"
-                    ? t("settings.sample_data_loading")
-                    : t("settings.load_sample_data")}
-                </Button>
-              </div>
-              {settings.demo_mode === "true" && (
-                <div className="pt-4 border-t">
-                  <p className="text-sm text-muted-foreground mb-2">
-                    {t("settings.demo_reset_description")}
-                  </p>
+            <ConfirmDialog
+              open={demoResetConfirmOpen}
+              onOpenChange={setDemoResetConfirmOpen}
+              title={t("settings.demo_reset_confirm_title")}
+              description={t("settings.demo_reset_confirm_body")}
+              variant="destructive"
+              confirmLabel={t("settings.reset_demo")}
+              onConfirm={handleResetDemo}
+              loading={demoBusy === "reset"}
+            />
+
+            <ConfirmDialog
+              open={restoreConfirmOpen}
+              onOpenChange={(o) => {
+                setRestoreConfirmOpen(o);
+                if (!o) setRestoreFile(null);
+              }}
+              title={t("settings.restore_confirm_title")}
+              description={t("settings.restore_confirm_body")}
+              variant="destructive"
+              confirmLabel={t("settings.restore_cta")}
+              onConfirm={handleRestore}
+              loading={restoreBusy}
+            />
+
+            <Dialog
+              open={wipeConfirmOpen}
+              onOpenChange={(o) => {
+                setWipeConfirmOpen(o);
+                if (!o) setWipeConfirmText("");
+              }}
+            >
+              <DialogContent className="sm:max-w-md">
+                <DialogHeader>
+                  <DialogTitle>{t("settings.wipe_confirm_title")}</DialogTitle>
+                </DialogHeader>
+                <p className="text-sm text-muted-foreground">{t("settings.wipe_confirm_body")}</p>
+                <FormField label={t("settings.wipe_confirm_text")}>
+                  <Input
+                    autoFocus
+                    value={wipeConfirmText}
+                    onChange={(e) => setWipeConfirmText(e.target.value)}
+                    placeholder="DELETE"
+                  />
+                </FormField>
+                <DialogFooter>
+                  <Button variant="outline" onClick={() => setWipeConfirmOpen(false)}>
+                    {t("common.cancel")}
+                  </Button>
                   <Button
                     variant="destructive"
-                    onClick={() => setDemoResetConfirmOpen(true)}
-                    disabled={demoBusy !== null}
+                    disabled={wipeConfirmText !== "DELETE" || wipeBusy}
+                    onClick={handleWipe}
                   >
-                    {t("settings.reset_demo")}
+                    {t("settings.wipe_cta")}
                   </Button>
-                </div>
-              )}
-            </CardContent>
-          </Card>
-
-          <ConfirmDialog
-            open={demoResetConfirmOpen}
-            onOpenChange={setDemoResetConfirmOpen}
-            title={t("settings.demo_reset_confirm_title")}
-            description={t("settings.demo_reset_confirm_body")}
-            variant="destructive"
-            confirmLabel={t("settings.reset_demo")}
-            onConfirm={handleResetDemo}
-            loading={demoBusy === "reset"}
-          />
-
-          <ConfirmDialog
-            open={restoreConfirmOpen}
-            onOpenChange={(o) => {
-              setRestoreConfirmOpen(o);
-              if (!o) setRestoreFile(null);
-            }}
-            title={t("settings.restore_confirm_title")}
-            description={t("settings.restore_confirm_body")}
-            variant="destructive"
-            confirmLabel={t("settings.restore_cta")}
-            onConfirm={handleRestore}
-            loading={restoreBusy}
-          />
-
-          <Dialog
-            open={wipeConfirmOpen}
-            onOpenChange={(o) => {
-              setWipeConfirmOpen(o);
-              if (!o) setWipeConfirmText("");
-            }}
-          >
-            <DialogContent className="sm:max-w-md">
-              <DialogHeader>
-                <DialogTitle>{t("settings.wipe_confirm_title")}</DialogTitle>
-              </DialogHeader>
-              <p className="text-sm text-muted-foreground">{t("settings.wipe_confirm_body")}</p>
-              <FormField label={t("settings.wipe_confirm_text")}>
-                <Input
-                  autoFocus
-                  value={wipeConfirmText}
-                  onChange={(e) => setWipeConfirmText(e.target.value)}
-                  placeholder="DELETE"
-                />
-              </FormField>
-              <DialogFooter>
-                <Button variant="ghost" onClick={() => setWipeConfirmOpen(false)}>
-                  {t("common.cancel")}
-                </Button>
-                <Button
-                  variant="destructive"
-                  disabled={wipeConfirmText !== "DELETE" || wipeBusy}
-                  onClick={handleWipe}
-                >
-                  {t("settings.wipe_cta")}
-                </Button>
-              </DialogFooter>
-            </DialogContent>
-          </Dialog>
-        </TabsContent>
+                </DialogFooter>
+              </DialogContent>
+            </Dialog>
+          </TabsContent>
+        )}
 
         <TabsContent value="business" className="max-w-3xl">
           <Card className="mt-4">
@@ -711,81 +1034,193 @@ export default function Settings() {
                     onBlur={() => {
                       const v = settings.company_email || "";
                       if (v && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v))
-                        setEmailError("Invalid email address");
+                        setEmailError(t("users.email_invalid"));
                       else setEmailError("");
                     }}
                     aria-invalid={!!emailError}
                   />
                 </FormField>
                 <FormField label={t("settings.phone")}>
-                  <Input value={settings.company_phone || ""} onChange={set("company_phone")} />
+                  <Input
+                    type="tel"
+                    value={settings.company_phone || ""}
+                    onChange={set("company_phone")}
+                  />
                 </FormField>
               </div>
-              <FormField label={t("settings.address")}>
-                <Textarea
-                  value={settings.company_address || ""}
-                  onChange={set("company_address")}
-                  rows={2}
+            </CardContent>
+          </Card>
+
+          <Card className="mt-4">
+            <CardHeader>
+              <CardTitle className="text-sm">{t("settings.address")}</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <FormField label={t("settings.street")}>
+                <Input
+                  value={settings.company_street || ""}
+                  onChange={set("company_street")}
+                  autoComplete="address-line1"
                 />
               </FormField>
-              <FormField label={t("settings.onboarding_country")}>
-                <select
-                  value={settings.company_country || ""}
-                  onChange={(e) => setSettings({ ...settings, company_country: e.target.value })}
-                  className="form-select"
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <FormField label={t("settings.postal_code")}>
+                  <Input
+                    value={settings.company_postal_code || ""}
+                    onChange={set("company_postal_code")}
+                    autoComplete="postal-code"
+                  />
+                </FormField>
+                <FormField label={t("settings.city")} className="sm:col-span-2">
+                  <Input
+                    value={settings.company_city || ""}
+                    onChange={set("company_city")}
+                    autoComplete="address-level2"
+                  />
+                </FormField>
+              </div>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <FormField label={t("settings.country")}>
+                  <CountryCombobox
+                    value={settings.company_country || ""}
+                    onChange={(code) => setSettings({ ...settings, company_country: code })}
+                    placeholder={t("settings.select_country")}
+                  />
+                </FormField>
+                {showState && (
+                  <FormField label={t("settings.state")}>
+                    <Input
+                      value={settings.company_state || ""}
+                      onChange={set("company_state")}
+                      autoComplete="address-level1"
+                    />
+                  </FormField>
+                )}
+              </div>
+              <CountrySlot country={settings.company_country || ""} />
+              <PrintedTextField
+                toggleLabel={t("settings.custom_address_toggle")}
+                label={t("settings.custom_address")}
+                hint={t("settings.custom_address_hint")}
+                value={settings.company_address || ""}
+                onChange={(text) => setSettings({ ...settings, company_address: text })}
+                placeholder={addressFromFields(settings, language)}
+                open={!!saved.company_address}
+              />
+            </CardContent>
+          </Card>
+
+          <Card className="mt-4">
+            <CardHeader>
+              <CardTitle className="text-sm">{t("settings.tax_registration")}</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <FormField
+                  label={t("settings.vat_id")}
+                  hint={
+                    taxId
+                      ? t("settings.onboarding_example", { example: taxId.example })
+                      : t("settings.vat_id_hint")
+                  }
                 >
-                  <option value="">{t("customers.select_country")}</option>
-                  {COUNTRIES.map((c) => (
-                    <option key={c.code} value={c.code}>
-                      {language === "tr" ? c.tr : c.en}
-                    </option>
-                  ))}
-                </select>
-              </FormField>
-              <FormField label={t("settings.tax_id")}>
-                <Input value={settings.company_tax_id || ""} onChange={set("company_tax_id")} />
-              </FormField>
-              <p className="text-sm text-muted-foreground">
-                {t("banking.legacy_settings")}{" "}
-                <a className="underline" href="/banking">
-                  {t("banking.title")}
-                </a>
-              </p>
-              <FormField label={t("settings.bank_details")} hint={t("settings.bank_details_hint")}>
-                <Textarea
-                  value={settings.company_bank_details || ""}
-                  onChange={set("company_bank_details")}
-                  rows={4}
-                  placeholder={"IBAN: …\nBIC: …\nBank name …"}
-                />
-              </FormField>
-              <div className="grid grid-cols-2 gap-4">
+                  <Input
+                    value={settings.company_tax_id || ""}
+                    onChange={set("company_tax_id")}
+                    autoCapitalize="characters"
+                  />
+                </FormField>
+                <FormField label={t("settings.tax_number")} hint={t("settings.tax_number_hint")}>
+                  <Input
+                    value={settings.company_tax_number || ""}
+                    onChange={set("company_tax_number")}
+                  />
+                </FormField>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card className="mt-4">
+            <CardHeader>
+              <CardTitle className="text-sm">{t("settings.bank_account")}</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <FormField
+                  label={t("settings.account_holder")}
+                  hint={t("settings.account_holder_hint")}
+                >
+                  <Input
+                    value={settings.company_account_holder || ""}
+                    onChange={set("company_account_holder")}
+                    placeholder={settings.company_name || ""}
+                  />
+                </FormField>
+                <FormField label={t("settings.bank_name")}>
+                  <Input
+                    value={settings.company_bank_name || ""}
+                    onChange={set("company_bank_name")}
+                  />
+                </FormField>
+              </div>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <FormField label={t("settings.iban")} hint={t("settings.iban_hint")}>
                   <Input
                     value={settings.company_iban || ""}
                     onChange={set("company_iban")}
-                    placeholder="DE89 3704 0044 0532 0130 00"
+                    autoCapitalize="characters"
                   />
                 </FormField>
                 <FormField label={t("settings.bic")}>
                   <Input
                     value={settings.company_bic || ""}
                     onChange={set("company_bic")}
-                    placeholder="COBADEFFXXX"
+                    autoCapitalize="characters"
                   />
                 </FormField>
               </div>
-              <FormField
-                label={t("settings.account_holder")}
-                hint={t("settings.account_holder_hint")}
-              >
-                <Input
-                  value={settings.company_account_holder || ""}
-                  onChange={set("company_account_holder")}
-                  placeholder={settings.company_name || ""}
-                />
+              <p className="text-sm text-muted-foreground">
+                {t("banking.legacy_settings")}{" "}
+                <a className="underline" href="/banking">
+                  {t("banking.title")}
+                </a>
+              </p>
+              <PrintedTextField
+                toggleLabel={t("settings.custom_bank_toggle")}
+                label={t("settings.bank_details")}
+                hint={t("settings.bank_details_hint")}
+                value={settings.company_bank_details || ""}
+                onChange={(text) => setSettings({ ...settings, company_bank_details: text })}
+                placeholder={bankFromFields(settings, t("settings.account_holder"))}
+                open={!!saved.company_bank_details}
+              />
+              <FormField label={t("settings.epc_qr_code")} group>
+                <label className="inline-flex items-center gap-2 text-sm">
+                  <Checkbox
+                    checked={settings.pdf_epc_qr_enabled === "true"}
+                    onCheckedChange={(checked) =>
+                      setSettings({
+                        ...settings,
+                        pdf_epc_qr_enabled: checked ? "true" : "false",
+                      })
+                    }
+                    disabled={!settings.company_iban}
+                  />
+                  {t("settings.epc_qr_code_enabled")}
+                </label>
+                <p className="text-xs text-muted-foreground mt-1">
+                  {t("settings.epc_qr_code_hint")}
+                </p>
               </FormField>
-              <FormField label={t("settings.logo")}>
+            </CardContent>
+          </Card>
+
+          <Card className="mt-4">
+            <CardHeader>
+              <CardTitle className="text-sm">{t("settings.branding")}</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <FormField label={t("settings.logo")} group>
                 <div className="flex items-center gap-4 mt-1">
                   {settings.company_logo && (
                     <div className="relative">
@@ -806,17 +1241,23 @@ export default function Settings() {
                       </Button>
                     </div>
                   )}
-                  <label className="cursor-pointer">
-                    <input
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={handleLogoUpload}
-                    />
-                    <div className="flex items-center gap-2 px-4 py-2 border rounded-lg text-sm hover:bg-accent transition-colors">
-                      <Upload className="h-4 w-4" /> {t("settings.upload_logo")}
-                    </div>
-                  </label>
+                  {isDemo ? (
+                    <p className="text-sm text-muted-foreground">
+                      {t("common.error_demo_uploads")}
+                    </p>
+                  ) : (
+                    <label className="cursor-pointer">
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="peer sr-only"
+                        onChange={handleLogoUpload}
+                      />
+                      <div className="flex items-center gap-2 px-4 py-2 border rounded-lg text-sm hover:bg-accent transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-ring peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-background">
+                        <Upload className="h-4 w-4" /> {t("settings.upload_logo")}
+                      </div>
+                    </label>
+                  )}
                 </div>
                 {logoColors.length > 0 && (
                   <div className="mt-3">
@@ -853,7 +1294,7 @@ export default function Settings() {
                   </div>
                 )}
               </FormField>
-              <FormField label={t("settings.watermark")} hint={t("settings.watermark_hint")}>
+              <FormField label={t("settings.watermark")} hint={t("settings.watermark_hint")} group>
                 <div className="flex items-center gap-4 mt-1">
                   {settings.watermark_image && (
                     <div className="relative">
@@ -874,27 +1315,32 @@ export default function Settings() {
                       </Button>
                     </div>
                   )}
-                  <label className="cursor-pointer">
-                    <input
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={handleWatermarkUpload}
-                    />
-                    <div className="flex items-center gap-2 px-4 py-2 border rounded-lg text-sm hover:bg-accent transition-colors">
-                      <Upload className="h-4 w-4" /> {t("settings.upload_watermark")}
-                    </div>
-                  </label>
+                  {isDemo ? (
+                    <p className="text-sm text-muted-foreground">
+                      {t("common.error_demo_uploads")}
+                    </p>
+                  ) : (
+                    <label className="cursor-pointer">
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="peer sr-only"
+                        onChange={handleWatermarkUpload}
+                      />
+                      <div className="flex items-center gap-2 px-4 py-2 border rounded-lg text-sm hover:bg-accent transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-ring peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-background">
+                        <Upload className="h-4 w-4" /> {t("settings.upload_watermark")}
+                      </div>
+                    </label>
+                  )}
                 </div>
                 {settings.watermark_image && (
                   <label className="mt-3 inline-flex items-center gap-2 text-sm">
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       checked={settings.watermark_enabled === "true"}
-                      onChange={(e) =>
+                      onCheckedChange={(checked) =>
                         setSettings({
                           ...settings,
-                          watermark_enabled: e.target.checked ? "true" : "false",
+                          watermark_enabled: checked ? "true" : "false",
                         })
                       }
                     />
@@ -902,7 +1348,14 @@ export default function Settings() {
                   </label>
                 )}
               </FormField>
+            </CardContent>
+          </Card>
 
+          <Card className="mt-4">
+            <CardHeader>
+              <CardTitle className="text-sm">{t("settings.online_invoices")}</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
               <FormField label={t("settings.public_url")} hint={t("settings.public_url_hint")}>
                 <Input
                   value={settings.public_url || ""}
@@ -912,15 +1365,14 @@ export default function Settings() {
                 />
               </FormField>
 
-              <FormField label={t("settings.pdf_qr_code")}>
+              <FormField label={t("settings.pdf_qr_code")} group>
                 <label className="inline-flex items-center gap-2 text-sm">
-                  <input
-                    type="checkbox"
+                  <Checkbox
                     checked={settings.pdf_qr_code_enabled === "true"}
-                    onChange={(e) =>
+                    onCheckedChange={(checked) =>
                       setSettings({
                         ...settings,
-                        pdf_qr_code_enabled: e.target.checked ? "true" : "false",
+                        pdf_qr_code_enabled: checked ? "true" : "false",
                       })
                     }
                     disabled={!settings.public_url}
@@ -931,26 +1383,6 @@ export default function Settings() {
                   {t("settings.pdf_qr_code_hint")}
                 </p>
               </FormField>
-
-              <FormField label={t("settings.epc_qr_code")}>
-                <label className="inline-flex items-center gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    checked={settings.pdf_epc_qr_enabled === "true"}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        pdf_epc_qr_enabled: e.target.checked ? "true" : "false",
-                      })
-                    }
-                    disabled={!settings.company_iban}
-                  />
-                  {t("settings.epc_qr_code_enabled")}
-                </label>
-                <p className="text-xs text-muted-foreground mt-1">
-                  {t("settings.epc_qr_code_hint")}
-                </p>
-              </FormField>
             </CardContent>
           </Card>
         </TabsContent>
@@ -959,77 +1391,135 @@ export default function Settings() {
           <Card className="mt-4">
             <CardHeader>
               <CardTitle className="text-sm">{t("settings.number_patterns")}</CardTitle>
+              <CardDescription>{t("settings.next_number_description")}</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              <FormField label={t("settings.invoice_number_pattern")}>
-                <Input
-                  value={settings.invoice_number_pattern || ""}
-                  onChange={set("invoice_number_pattern")}
-                  placeholder="INV-{YYYY}-{SEQ4}"
+              {(
+                [
+                  [
+                    "invoice",
+                    "settings.invoice_number_pattern",
+                    "INV-{YYYY}-{SEQ4}",
+                    invoicePatternRef,
+                  ],
+                  ["quote", "settings.quote_number_pattern", "QT-{YYYY}-{SEQ4}", quotePatternRef],
+                  [
+                    "proforma",
+                    "settings.proforma_number_pattern",
+                    "PRO-{YYYY}-{SEQ4}",
+                    proformaPatternRef,
+                  ],
+                  [
+                    "credit_note",
+                    "settings.credit_note_number_pattern",
+                    "CN-{YYYY}-{SEQ4}",
+                    creditPatternRef,
+                  ],
+                ] as const
+              ).map(([kind, labelKey, placeholder, ref]) => (
+                <NumberPatternField
+                  key={kind}
+                  kind={kind}
+                  label={t(labelKey)}
+                  placeholder={placeholder}
+                  pattern={settings[`${kind}_number_pattern`] || ""}
+                  onPatternChange={(value) =>
+                    setSettings((s) => ({ ...s, [`${kind}_number_pattern`]: value }))
+                  }
+                  patternRef={ref}
+                  next={settings[`${kind}_number_next`] ?? ""}
+                  savedNext={saved[`${kind}_number_next`] ?? ""}
+                  onNextChange={(value) =>
+                    setSettings((s) => ({ ...s, [`${kind}_number_next`]: value }))
+                  }
                 />
-                {settings.invoice_number_pattern && (
-                  <p className="text-xs text-muted-foreground">
-                    {t("settings.preview")}{" "}
-                    <span className="font-medium text-foreground">
-                      {previewNumberPattern(settings.invoice_number_pattern)}
-                    </span>
-                  </p>
-                )}
-              </FormField>
-              <FormField label={t("settings.quote_number_pattern")}>
-                <Input
-                  value={settings.quote_number_pattern || ""}
-                  onChange={set("quote_number_pattern")}
-                  placeholder="QT-{YYYY}-{SEQ4}"
+              ))}
+              <FormField label={t("settings.pattern_tokens")} hint={t("common.tokens_hint")} group>
+                <TokenChips
+                  tokens={patternTokens}
+                  targets={[
+                    tokenTarget("invoice_number_pattern", invoicePatternRef),
+                    tokenTarget("quote_number_pattern", quotePatternRef),
+                    tokenTarget("proforma_number_pattern", proformaPatternRef),
+                    tokenTarget("credit_note_number_pattern", creditPatternRef),
+                  ]}
                 />
-                {settings.quote_number_pattern && (
-                  <p className="text-xs text-muted-foreground">
-                    {t("settings.preview")}{" "}
-                    <span className="font-medium text-foreground">
-                      {previewNumberPattern(settings.quote_number_pattern)}
-                    </span>
-                  </p>
-                )}
               </FormField>
-              <FormField label={t("settings.credit_note_number_pattern")}>
-                <Input
-                  value={settings.credit_note_number_pattern || ""}
-                  onChange={set("credit_note_number_pattern")}
-                  placeholder="CN-{YYYY}-{SEQ4}"
-                />
-                {settings.credit_note_number_pattern && (
-                  <p className="text-xs text-muted-foreground">
-                    {t("settings.preview")}{" "}
-                    <span className="font-medium text-foreground">
-                      {previewNumberPattern(settings.credit_note_number_pattern)}
-                    </span>
-                  </p>
-                )}
-              </FormField>
-              <p className="text-xs text-muted-foreground">{t("settings.pattern_variables")}</p>
             </CardContent>
           </Card>
+
+          <div className="mt-4 grid gap-4 md:grid-cols-2">
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-sm">{t("settings.invoice_defaults")}</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <FormField label={t("settings.default_payment_terms")}>
+                  <PaymentTermsPicker
+                    value={settings.default_payment_terms || ""}
+                    onChange={(value) => setSettings({ ...settings, default_payment_terms: value })}
+                  />
+                </FormField>
+                <FormField label={t("settings.default_notes")}>
+                  <Textarea
+                    value={settings.default_notes || ""}
+                    onChange={set("default_notes")}
+                    rows={3}
+                  />
+                </FormField>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-sm">{t("settings.quote_defaults")}</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <FormField label={t("quote_form.valid_for")}>
+                  <NativeSelect
+                    value={settings.default_quote_validity_days || ""}
+                    onChange={(e) =>
+                      setSettings({ ...settings, default_quote_validity_days: e.target.value })
+                    }
+                  >
+                    <option value="">{t("quote_form.no_end_date")}</option>
+                    {quoteValidityChoices.map((days) => (
+                      <option key={days} value={String(days)}>
+                        {t("quote_form.valid_days", { days })}
+                      </option>
+                    ))}
+                  </NativeSelect>
+                </FormField>
+                <FormField label={t("settings.default_notes")}>
+                  <Textarea
+                    value={settings.default_quote_notes || ""}
+                    onChange={set("default_quote_notes")}
+                    rows={3}
+                  />
+                </FormField>
+              </CardContent>
+            </Card>
+          </div>
 
           <Card className="mt-4">
             <CardHeader>
-              <CardTitle className="text-sm">{t("settings.invoice_defaults")}</CardTitle>
+              <CardTitle className="text-sm">{t("settings.markdown")}</CardTitle>
             </CardHeader>
-            <CardContent className="space-y-4">
-              <FormField label={t("settings.default_payment_terms")}>
-                <PaymentTermsPicker
-                  value={settings.default_payment_terms || ""}
-                  onChange={(value) => setSettings({ ...settings, default_payment_terms: value })}
+            <CardContent>
+              <label className="flex items-center gap-2 text-sm">
+                <Checkbox
+                  checked={settings.markdown_enabled === "true"}
+                  onCheckedChange={(checked) =>
+                    setSettings({ ...settings, markdown_enabled: checked ? "true" : "false" })
+                  }
                 />
-              </FormField>
-              <FormField label={t("settings.default_notes")}>
-                <Textarea
-                  value={settings.default_notes || ""}
-                  onChange={set("default_notes")}
-                  rows={3}
-                />
-              </FormField>
+                {t("settings.markdown_enabled")}
+              </label>
+              <p className="mt-1 text-xs text-muted-foreground">{t("settings.markdown_hint")}</p>
             </CardContent>
           </Card>
+
+          <CustomFieldsCard />
         </TabsContent>
 
         <TabsContent value="tax" className="max-w-3xl">
@@ -1038,46 +1528,45 @@ export default function Settings() {
               <CardTitle className="text-sm">{t("settings.tax_settings")}</CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <FormField label={t("settings.tax_label")}>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <FormField label={t("settings.tax_label")} hint={t("settings.tax_label_hint")}>
                   <Input
                     value={settings.tax_label || ""}
                     onChange={set("tax_label")}
                     placeholder={t("settings.tax_label_placeholder")}
                   />
                 </FormField>
-                <FormField label={t("settings.default_tax_rate")}>
-                  <NumberInput
-                    value={settings.default_tax_rate || "0"}
-                    min={0}
-                    max={100}
-                    decimals={2}
-                    onValueChange={(v) => setSettings({ ...settings, default_tax_rate: String(v) })}
-                  />
-                </FormField>
-                <FormField label={t("settings.prices_include_tax")}>
-                  <select
-                    value={settings.prices_include_tax || "false"}
-                    onChange={(e) =>
-                      setSettings({ ...settings, prices_include_tax: e.target.value })
-                    }
-                    className="form-select"
+                <FormField label={t("settings.default_tax")} hint={t("settings.default_tax_hint")}>
+                  <NativeSelect
+                    value={settings.default_tax_id || ""}
+                    onChange={(e) => setSettings({ ...settings, default_tax_id: e.target.value })}
                   >
-                    <option value="false">{t("common.no")}</option>
-                    <option value="true">{t("common.yes")}</option>
-                  </select>
+                    <option value="">{t("common.none")}</option>
+                    {taxDefs.map((td) => (
+                      <option key={td.id} value={td.id}>
+                        {taxLabel(td)}
+                      </option>
+                    ))}
+                  </NativeSelect>
                 </FormField>
               </div>
-              <FormField label={t("settings.tax_rounding_mode")}>
-                <select
-                  value={settings.tax_rounding_mode || "line"}
-                  onChange={(e) => setSettings({ ...settings, tax_rounding_mode: e.target.value })}
-                  className="form-select"
-                >
-                  <option value="line">{t("settings.rounding_per_line")}</option>
-                  <option value="total">{t("settings.rounding_on_total")}</option>
-                </select>
-              </FormField>
+              <div className="flex items-start gap-3">
+                <Switch
+                  id={pricesTaxId}
+                  checked={settings.prices_include_tax === "true"}
+                  onCheckedChange={(checked) =>
+                    setSettings({ ...settings, prices_include_tax: checked ? "true" : "false" })
+                  }
+                  aria-describedby={`${pricesTaxId}-hint`}
+                  className="mt-0.5"
+                />
+                <div className="space-y-0.5">
+                  <Label htmlFor={pricesTaxId}>{t("settings.prices_include_tax")}</Label>
+                  <p id={`${pricesTaxId}-hint`} className="text-xs text-muted-foreground">
+                    {t("settings.prices_include_tax_hint")}
+                  </p>
+                </div>
+              </div>
             </CardContent>
           </Card>
 
@@ -1109,16 +1598,40 @@ export default function Settings() {
                         <th className="text-left px-4 py-2 font-medium">
                           {t("settings.tax_description")}
                         </th>
-                        <th className="text-right px-4 py-2 font-medium" />
+                        <th className="relative text-right px-4 py-2 font-medium">
+                          <span className="sr-only">{t("common.actions")}</span>
+                        </th>
                       </tr>
                     </thead>
                     <tbody>
                       {taxDefs.map((td) => (
                         <tr key={td.id} className="border-b last:border-b-0">
-                          <td className="px-4 py-2">{td.name}</td>
-                          <td className="px-4 py-2">{td.rate}%</td>
+                          <td className="px-4 py-2">
+                            <span className="inline-flex flex-wrap items-center gap-1.5">
+                              {taxName(td.name)}
+                              {!!td.is_default && (
+                                <Badge className="border-brand-tint bg-brand-soft text-foreground">
+                                  {t("settings.tax_default_badge")}
+                                </Badge>
+                              )}
+                            </span>
+                          </td>
+                          <td className="px-4 py-2">
+                            {formatNumber(td.rate)}%
+                            {td.components?.length > 1 && (
+                              <span className="block text-xs text-muted-foreground">
+                                {td.components
+                                  .map(
+                                    (c: { name: string; rate: number }) =>
+                                      `${c.name} ${formatNumber(c.rate)}%`,
+                                  )
+                                  .join(" + ")}
+                              </span>
+                            )}
+                          </td>
                           <td className="px-4 py-2 text-muted-foreground">
-                            {td.description || "—"}
+                            {/* The row of a new installation says the same in English. */}
+                            {(td.name !== "No Tax" && td.description) || "—"}
                           </td>
                           <td className="px-4 py-2 text-right">
                             <div className="flex justify-end gap-1">
@@ -1126,6 +1639,7 @@ export default function Settings() {
                                 variant="ghost"
                                 size="icon-sm"
                                 onClick={() => openEditTax(td)}
+                                aria-label={t("common.edit")}
                               >
                                 <Pencil className="h-3.5 w-3.5" />
                               </Button>
@@ -1133,6 +1647,7 @@ export default function Settings() {
                                 variant="ghost"
                                 size="icon-sm"
                                 onClick={() => setDeletingTaxId(td.id)}
+                                aria-label={t("common.delete")}
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
                               </Button>
@@ -1147,7 +1662,11 @@ export default function Settings() {
             </CardContent>
           </Card>
 
-          <Dialog open={taxDialogOpen} onOpenChange={setTaxDialogOpen}>
+          <FormDialog
+            open={taxDialogOpen}
+            onOpenChange={setTaxDialogOpen}
+            dirty={taxDirty && !taxLoading}
+          >
             <DialogContent className="sm:max-w-md">
               <DialogHeader>
                 <DialogTitle>
@@ -1155,44 +1674,128 @@ export default function Settings() {
                 </DialogTitle>
               </DialogHeader>
               <div className="space-y-4">
-                <FormField label={t("settings.tax_name")}>
+                <FormField
+                  label={t("settings.tax_name")}
+                  error={taxCheck.getError("name")}
+                  required
+                >
                   <Input
                     value={taxForm.name}
-                    onChange={(e) => setTaxForm({ ...taxForm, name: e.target.value })}
+                    onChange={(e) => setTaxField("name", e.target.value)}
                     placeholder={t("settings.tax_label_placeholder")}
                   />
                 </FormField>
-                <FormField label={t("settings.tax_rate")}>
-                  <NumberInput
-                    value={taxForm.rate}
-                    min={0}
-                    max={100}
-                    decimals={2}
-                    onValueChange={(v) => setTaxForm({ ...taxForm, rate: String(v) })}
-                  />
-                </FormField>
+                {/* A tax that is part of a combined tax can't combine others. */}
+                {!taxIsComponent && (
+                  <div className="space-y-1.5">
+                    <Label id={taxKindId}>{t("settings.tax_kind")}</Label>
+                    <div>
+                      <ChoiceChips
+                        labelledBy={taxKindId}
+                        value={taxForm.kind}
+                        onChange={(kind) =>
+                          updateTaxForm(
+                            { ...taxForm, kind: kind as TaxFormState["kind"] },
+                            "component_ids",
+                          )
+                        }
+                        choices={[
+                          { value: "single", label: t("settings.tax_kind_single") },
+                          { value: "combined", label: t("settings.tax_kind_combined") },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                )}
+                {taxForm.kind === "single" ? (
+                  <FormField
+                    label={t("settings.tax_rate")}
+                    error={taxCheck.getError("rate")}
+                    required
+                  >
+                    <NumberInput
+                      value={taxForm.rate}
+                      min={0}
+                      max={100}
+                      maxDecimals={3}
+                      onValueChange={(v) => setTaxField("rate", String(v))}
+                      onEmpty={() => setTaxField("rate", "")}
+                    />
+                  </FormField>
+                ) : (
+                  <FormField
+                    label={t("settings.tax_components")}
+                    hint={t("settings.tax_components_hint")}
+                    error={taxCheck.getError("component_ids")}
+                    required
+                    group
+                  >
+                    {componentChoices.length === 0 ? (
+                      <p className="text-sm text-muted-foreground">
+                        {t("settings.tax_no_single_taxes")}
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {componentChoices.map((td) => (
+                          <label key={td.id} className="flex items-center gap-2 text-sm">
+                            <Checkbox
+                              checked={taxForm.component_ids.includes(td.id)}
+                              onCheckedChange={(checked) => toggleTaxComponent(td.id, !!checked)}
+                            />
+                            {taxLabel(td)}
+                          </label>
+                        ))}
+                        {chosenComponents.length > 1 && (
+                          <p className="text-sm font-medium">
+                            {t("settings.tax_combined_rate", {
+                              rate: `${combinedTaxRate(chosenComponents)}%`,
+                            })}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </FormField>
+                )}
+                {taxForm.kind === "single" && (
+                  <FormField
+                    label={t("settings.tax_registration_number")}
+                    hint={t("settings.tax_registration_number_hint")}
+                  >
+                    <Input
+                      value={taxForm.vendor_tax_id}
+                      maxLength={100}
+                      onChange={(e) => setTaxField("vendor_tax_id", e.target.value)}
+                    />
+                  </FormField>
+                )}
                 <FormField label={t("settings.tax_description")}>
                   <Input
                     value={taxForm.description}
-                    onChange={(e) => setTaxForm({ ...taxForm, description: e.target.value })}
+                    onChange={(e) => setTaxField("description", e.target.value)}
                   />
                 </FormField>
               </div>
               <DialogFooter>
-                <Button onClick={handleSaveTax} disabled={taxLoading || !taxForm.name.trim()}>
-                  <Save className="h-4 w-4 mr-1" />
+                <Button
+                  variant="outline"
+                  onClick={() => setTaxDialogOpen(false)}
+                  disabled={taxLoading}
+                >
+                  {t("common.cancel")}
+                </Button>
+                <Button onClick={handleSaveTax} disabled={taxLoading}>
                   {taxLoading ? t("common.saving") : t("common.save")}
                 </Button>
               </DialogFooter>
             </DialogContent>
-          </Dialog>
+          </FormDialog>
 
           <ConfirmDialog
             open={!!deletingTaxId}
             onOpenChange={(open) => {
               if (!open) setDeletingTaxId(null);
             }}
-            title={t("settings.tax_deleted")}
+            title={t("settings.delete_tax_title")}
             description={t("settings.confirm_delete_tax")}
             variant="destructive"
             confirmLabel={t("common.delete")}
@@ -1218,11 +1821,11 @@ export default function Settings() {
                   <div className="flex items-center gap-2 text-sm">
                     <span className="text-muted-foreground">{t("settings.smtp_status")}</span>
                     {settings.email_configured === "true" ? (
-                      <span className="text-emerald-600 font-medium">
+                      <span className="text-success font-medium">
                         {t("settings.smtp_configured")}
                       </span>
                     ) : (
-                      <span className="text-amber-600 font-medium">
+                      <span className="text-warning font-medium">
                         {t("settings.smtp_not_configured")}
                       </span>
                     )}
@@ -1245,6 +1848,24 @@ export default function Settings() {
                   placeholder="reply@example.com"
                 />
               </FormField>
+              <FormField label={t("settings.bcc")} hint={t("settings.bcc_hint")} error={bccError}>
+                <Input
+                  type="email"
+                  multiple
+                  value={settings.email_bcc || ""}
+                  onChange={(e) => {
+                    setSettings({ ...settings, email_bcc: e.target.value });
+                    setBccError("");
+                  }}
+                  onBlur={() => {
+                    const list = parseAddressList(settings.email_bcc || "");
+                    if (!list) setBccError(t("send_dialog.bcc_invalid"));
+                    else if (list.length > MAX_CC)
+                      setBccError(t("send_dialog.bcc_too_many", { count: MAX_CC }));
+                  }}
+                  placeholder="archive@example.com, books@example.com"
+                />
+              </FormField>
               <FormField label={t("settings.email_footer")}>
                 <Textarea
                   value={settings.email_footer_text || ""}
@@ -1253,32 +1874,11 @@ export default function Settings() {
                   placeholder={t("settings.email_footer_placeholder")}
                 />
               </FormField>
-              <div className="pt-2 border-t space-y-3">
-                <div>
-                  <p className="text-sm font-medium">{t("settings.invoice_email_template")}</p>
-                  <p className="text-xs text-muted-foreground mt-0.5">
-                    {t("settings.invoice_email_template_hint")}
-                  </p>
-                </div>
-                <FormField label={t("settings.email_template_subject")}>
-                  <Input
-                    value={settings.invoice_email_subject || ""}
-                    onChange={set("invoice_email_subject")}
-                    placeholder={t("settings.email_template_subject_default")}
-                  />
-                </FormField>
-                <FormField label={t("settings.email_template_body")}>
-                  <Textarea
-                    value={settings.invoice_email_body || ""}
-                    onChange={set("invoice_email_body")}
-                    rows={8}
-                    className="font-mono text-xs"
-                    placeholder={t("settings.email_template_body_default")}
-                  />
-                </FormField>
-                <p className="text-[11px] text-muted-foreground">
-                  {t("settings.email_template_variables")}
-                </p>
+              <div className="pt-2 border-t">
+                <EmailTemplates
+                  settings={settings}
+                  onChange={(key, value) => setSettings((s) => ({ ...s, [key]: value }))}
+                />
               </div>
               {settings.email_configured === "true" && !hasSlot("settings-email") && (
                 <div className="pt-2 border-t">
@@ -1299,7 +1899,7 @@ export default function Settings() {
                         if (!input?.value) return;
                         try {
                           await api.testEmail(input.value);
-                          toast.success("Test email sent!");
+                          toast.success(t("settings.test_email_sent"));
                         } catch (err: unknown) {
                           toast.error(formatApiError(err, t));
                         }
@@ -1319,26 +1919,52 @@ export default function Settings() {
             </CardHeader>
             <CardContent className="space-y-4">
               <label className="flex items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
+                <Checkbox
                   checked={settings.notify_on_invoice_view === "true"}
-                  onChange={(e) =>
+                  onCheckedChange={(checked) =>
                     setSettings({
                       ...settings,
-                      notify_on_invoice_view: e.target.checked ? "true" : "false",
+                      notify_on_invoice_view: checked ? "true" : "false",
                     })
                   }
-                  className="rounded"
                 />
                 {t("settings.notify_on_invoice_view")}
               </label>
               <p className="text-xs text-muted-foreground">
                 {t("settings.notify_on_invoice_view_hint")}
               </p>
+              <label className="flex items-center gap-2 text-sm">
+                <Checkbox
+                  checked={settings.notify_on_quote_answer !== "false"}
+                  onCheckedChange={(checked) =>
+                    setSettings({
+                      ...settings,
+                      notify_on_quote_answer: checked ? "true" : "false",
+                    })
+                  }
+                />
+                {t("settings.notify_on_quote_answer")}
+              </label>
+              <p className="text-xs text-muted-foreground">
+                {t("settings.notify_on_quote_answer_hint")}
+              </p>
+              <label className="flex items-center gap-2 text-sm">
+                <Checkbox
+                  checked={settings.notify_on_customer_message !== "false"}
+                  onCheckedChange={(checked) =>
+                    setSettings({
+                      ...settings,
+                      notify_on_customer_message: checked ? "true" : "false",
+                    })
+                  }
+                />
+                {t("settings.notify_on_customer_message")}
+              </label>
+              <p className="text-xs text-muted-foreground">
+                {t("settings.notify_on_customer_message_hint")}
+              </p>
             </CardContent>
           </Card>
-
-          <OutgoingWebhooksCard />
         </TabsContent>
         <TabsContent value="payments" className="max-w-3xl">
           {/* Overlay-provided payment integrations (e.g. platform Connect). */}
@@ -1346,60 +1972,132 @@ export default function Settings() {
           <Card className="mt-4">
             <CardHeader>
               <CardTitle className="text-sm">{t("settings.stripe_title")}</CardTitle>
+              {!overlayPayments && (
+                <CardAction>
+                  <KeysBadge configured={stripeConfigured} />
+                </CardAction>
+              )}
             </CardHeader>
             <CardContent className="space-y-4">
-              <p className="text-sm text-muted-foreground">{t("settings.stripe_info")}</p>
-              <label className="flex items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
+              {!overlayPayments && (
+                <p className="text-sm text-muted-foreground">{t("settings.stripe_info")}</p>
+              )}
+              <label className="flex items-center gap-2 text-sm has-disabled:opacity-60">
+                <Checkbox
                   checked={settings.stripe_enabled === "true"}
-                  onChange={(e) =>
+                  // Without keys it can only be switched off.
+                  disabled={!stripeConfigured && settings.stripe_enabled !== "true"}
+                  onCheckedChange={(checked) =>
                     setSettings({
                       ...settings,
-                      stripe_enabled: e.target.checked ? "true" : "false",
+                      stripe_enabled: checked ? "true" : "false",
                     })
                   }
-                  className="rounded"
                 />
                 {t("settings.stripe_enable")}
               </label>
-            </CardContent>
-          </Card>
-          <Card className="mt-4">
-            <CardHeader>
-              <CardTitle className="text-sm">{t("settings.paypal_title")}</CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <p className="text-sm text-muted-foreground">{t("settings.paypal_info")}</p>
-              <label className="flex items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={settings.paypal_enabled === "true"}
-                  onChange={(e) =>
+              <label className="flex items-start gap-2 text-sm has-disabled:opacity-60">
+                <Checkbox
+                  checked={settings.stripe_sepa_enabled === "true"}
+                  disabled={!stripeConfigured && settings.stripe_sepa_enabled !== "true"}
+                  onCheckedChange={(checked) =>
                     setSettings({
                       ...settings,
-                      paypal_enabled: e.target.checked ? "true" : "false",
+                      stripe_sepa_enabled: checked ? "true" : "false",
                     })
                   }
-                  className="rounded"
+                  className="mt-0.5"
                 />
-                {t("settings.paypal_enable")}
+                <span>
+                  <span className="block">{t("settings.stripe_sepa_enable")}</span>
+                  <span className="block text-xs text-muted-foreground">
+                    {t("settings.stripe_sepa_hint")}
+                  </span>
+                </span>
               </label>
+              <SepaSetupNotice enabled={settings.stripe_sepa_enabled === "true"} />
+              <SetupBlock
+                open={!stripeConfigured}
+                envVars={
+                  overlayPayments
+                    ? undefined
+                    : ["STRIPE_SECRET_KEY", "STRIPE_PUBLISHABLE_KEY", "STRIPE_WEBHOOK_SECRET"]
+                }
+                webhookUrl={overlayPayments ? undefined : `${webhookBase}/api/v1/webhooks/stripe`}
+                events={[
+                  "checkout.session.completed",
+                  "checkout.session.async_payment_succeeded",
+                  "checkout.session.async_payment_failed",
+                  "payment_intent.succeeded",
+                  "payment_intent.payment_failed",
+                ]}
+                docsHref={
+                  overlayPayments ? undefined : "https://docs.inkvoice.app/features/payments#stripe"
+                }
+              />
             </CardContent>
           </Card>
+          {!overlayPayments && (
+            <CardFeeCard
+              settings={settings}
+              saved={saved}
+              onChange={(values) => setSettings((s) => ({ ...s, ...values }))}
+            />
+          )}
+          {/* Without its own keys an overlay can't take PayPal, so the card would be a dead switch. */}
+          {(!overlayPayments || paypalConfigured) && (
+            <Card className="mt-4">
+              <CardHeader>
+                <CardTitle className="text-sm">{t("settings.paypal_title")}</CardTitle>
+                <CardAction>
+                  <KeysBadge configured={paypalConfigured} />
+                </CardAction>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <p className="text-sm text-muted-foreground">{t("settings.paypal_info")}</p>
+                <label className="flex items-center gap-2 text-sm has-disabled:opacity-60">
+                  <Checkbox
+                    checked={settings.paypal_enabled === "true"}
+                    disabled={!paypalConfigured && settings.paypal_enabled !== "true"}
+                    onCheckedChange={(checked) =>
+                      setSettings({
+                        ...settings,
+                        paypal_enabled: checked ? "true" : "false",
+                      })
+                    }
+                  />
+                  {t("settings.paypal_enable")}
+                </label>
+                <SetupBlock
+                  open={!paypalConfigured}
+                  envVars={["PAYPAL_CLIENT_ID", "PAYPAL_SECRET", "PAYPAL_WEBHOOK_ID", "PAYPAL_ENV"]}
+                  webhookUrl={`${webhookBase}/api/v1/webhooks/paypal`}
+                  events={["CHECKOUT.ORDER.APPROVED"]}
+                  docsHref="https://docs.inkvoice.app/features/payments#paypal"
+                />
+              </CardContent>
+            </Card>
+          )}
         </TabsContent>
         <TabsContent value="reminders" className="max-w-3xl">
-          <Card className="mt-4">
-            <CardHeader>
-              <CardTitle className="text-sm">{t("settings.payment_reminders")}</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <p className="text-sm text-muted-foreground mb-4">{t("settings.reminders_info")}</p>
-              <p className="text-sm text-muted-foreground">{t("settings.reminders_variables")}</p>
-            </CardContent>
-          </Card>
+          <ReminderRulesCard
+            formats={{
+              currency: settings.currency,
+              number_format: settings.number_format,
+              date_format: settings.date_format,
+            }}
+          />
 
-          <ReminderRulesCard />
+          <StatementScheduleCard
+            settings={settings}
+            saved={saved}
+            onChange={(values) => setSettings({ ...settings, ...values })}
+          />
+
+          <PaymentConfirmationsCard
+            settings={settings}
+            onChange={(values) => setSettings({ ...settings, ...values })}
+          />
 
           <Card className="mt-4">
             <CardHeader>
@@ -1407,16 +2105,14 @@ export default function Settings() {
             </CardHeader>
             <CardContent className="space-y-4">
               <label className="flex items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
+                <Checkbox
                   checked={settings.late_fee_enabled === "true"}
-                  onChange={(e) =>
+                  onCheckedChange={(checked) =>
                     setSettings({
                       ...settings,
-                      late_fee_enabled: e.target.checked ? "true" : "false",
+                      late_fee_enabled: checked ? "true" : "false",
                     })
                   }
-                  className="rounded"
                 />
                 {t("settings.enable_late_fees")}
               </label>
@@ -1424,16 +2120,15 @@ export default function Settings() {
                 <>
                   <div className="grid grid-cols-2 gap-4">
                     <FormField label={t("settings.fee_type")}>
-                      <select
+                      <NativeSelect
                         value={settings.late_fee_type || "percentage"}
                         onChange={(e) =>
                           setSettings({ ...settings, late_fee_type: e.target.value })
                         }
-                        className="form-select"
                       >
                         <option value="percentage">{t("settings.fee_type_percentage")}</option>
                         <option value="fixed">{t("settings.fee_type_fixed")}</option>
-                      </select>
+                      </NativeSelect>
                     </FormField>
                     <FormField label={t("settings.fee_value")}>
                       <NumberInput
@@ -1460,18 +2155,18 @@ export default function Settings() {
                       />
                     </FormField>
                     <FormField label={t("settings.fee_frequency")}>
-                      <select
+                      <NativeSelect
                         value={settings.late_fee_frequency || "once"}
                         onChange={(e) =>
                           setSettings({ ...settings, late_fee_frequency: e.target.value })
                         }
-                        className="form-select"
                       >
                         <option value="once">{t("settings.fee_once")}</option>
                         <option value="monthly">{t("settings.fee_monthly")}</option>
-                      </select>
+                      </NativeSelect>
                     </FormField>
                   </div>
+                  <p className="text-xs text-muted-foreground">{t("settings.late_fees_hint")}</p>
                 </>
               )}
             </CardContent>
@@ -1489,10 +2184,11 @@ export default function Settings() {
         </TabsContent>
         <TabsContent value="api" className="max-w-3xl">
           <ApiTokensCard />
+          <OutgoingWebhooksCard />
           <DeviceSessionsCard />
         </TabsContent>
 
-        {getSettingsTabs()
+        {registeredTabs(owner)
           .filter((spec) => !(spec.hidden?.() ?? false))
           .map((spec) => (
             <TabsContent key={spec.id} value={spec.id} className="space-y-4">
@@ -1501,14 +2197,29 @@ export default function Settings() {
           ))}
       </Tabs>
 
-      {tab !== "templates" &&
-        tab !== "products" &&
-        !getSettingsTabs().some((s) => s.id === tab && s.hideSave) && (
-          <Button onClick={handleSave} disabled={loading}>
-            <Save className="h-4 w-4 mr-1" />
-            {loading ? t("common.saving") : t("settings.save_settings")}
-          </Button>
-        )}
+      <UnsavedChangesBar
+        className="mt-auto"
+        show={dirty}
+        saving={loading}
+        onDiscard={handleDiscard}
+        onSave={() => handleSave()}
+      />
+      <ExchangeRateDialog
+        open={reportingRateOpen}
+        onOpenChange={setReportingRateOpen}
+        title={t("settings.base_currency_change_title", { currency: reportsIn(settings) })}
+        description={t("settings.base_currency_change_hint", { from: reportsIn(saved) })}
+        currency={reportsIn(saved)}
+        baseCurrency={reportsIn(settings)}
+        rate={0}
+        changing
+        onSave={handleSave}
+      />
+      {/* The tabs share one set of fields, so moving between them keeps the changes. */}
+      <UnsavedChangesPrompt
+        when={dirty && !loading}
+        allow={(to) => to.pathname === "/settings" || to.pathname.startsWith("/settings/")}
+      />
     </div>
   );
 }

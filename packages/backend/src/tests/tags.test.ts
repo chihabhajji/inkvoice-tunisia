@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { unlinkSync } from "node:fs";
 import type { Hono } from "hono";
 import { createApp } from "../app";
-import { closeDatabase, initDatabase } from "../database/connection";
+import { closeDatabase, getDb, initDatabase } from "../database/connection";
 import { runMigrations } from "../database/migrations";
 import { seed } from "../database/seed";
 import { createCustomer, listCustomers, updateCustomer } from "../services/customer.service";
@@ -12,7 +12,13 @@ import {
   listInvoices,
   updateInvoice,
 } from "../services/invoice.service";
-import { getTagsForItem, listTags, removeItemTags, setItemTags } from "../services/tag.service";
+import {
+  getTagsForItem,
+  getTagsForItems,
+  listTags,
+  removeItemTags,
+  setItemTags,
+} from "../services/tag.service";
 import { resetEnvCache } from "../utils/env";
 
 const TEST_DB = "./data/test-tags.db";
@@ -240,5 +246,70 @@ describe("tags API", () => {
       body: JSON.stringify({ tags: ["x"] }),
     });
     expect(res.status).toBe(404);
+  });
+});
+
+describe("tags with letters outside A to Z", () => {
+  const TAGS: [string, string[]][] = [
+    ["Öncelikli", ["öncelikli", "ÖNCELİKLİ"]],
+    ["İnşaat", ["inşaat", "İNŞAAT"]],
+    ["Énergie", ["énergie", "ÉNERGIE"]],
+    ["Логистика", ["логистика"]],
+  ];
+
+  test("are found and kept as one tag, whatever their capitals", async () => {
+    const invoiceIds = TAGS.map(([tag]) => makeInvoice(makeCustomer(`Tagged ${tag}`).id, [tag]).id);
+    const found = async (path: string) =>
+      ((await (await authed(`/api/v1/invoices${path}`)).json()) as any).data;
+    for (const [i, [tag, others]] of TAGS.entries()) {
+      for (const typed of [tag, ...others]) {
+        const query = `?tags=${encodeURIComponent(typed)}`;
+        expect([typed, (await found(query)).items.map((item: any) => item.id)]).toEqual([
+          typed,
+          [invoiceIds[i]],
+        ]);
+        expect((await found(`/counts${query}`)).by_status.draft).toBe(1);
+        const customer = makeCustomer("Again", [typed, tag]);
+        expect(getTagsForItem(customer.id, "customer")).toEqual([tag]);
+      }
+    }
+  });
+
+  test("that an older version made twice are one tag in the list", () => {
+    const [older, newer] = ["YILDIZ", "Yıldız"].map((name, i) => {
+      const customer = makeCustomer(`Twice ${i}`, [name === "YILDIZ" ? name : "Other"]);
+      if (name === "Yıldız") getDb().run("UPDATE tags SET name = ? WHERE name = 'Other'", [name]);
+      return customer.id;
+    });
+    const twice = listTags().filter((tag) => /^y/i.test(tag.name));
+    expect(twice).toEqual([{ name: "YILDIZ", count: 2 }]);
+    const found = listCustomers({ page: 1, limit: 100, tags: "YILDIZ" }).items.map((c) => c.id);
+    expect(found.sort()).toEqual([older, newer].sort());
+    // A customer with both shows one, and keeps it when it is saved.
+    getDb().run(
+      "INSERT OR IGNORE INTO item_tags (tag_id, item_id, item_type) SELECT id, ?, 'customer' FROM tags WHERE name IN ('YILDIZ', 'Yıldız')",
+      [newer],
+    );
+    expect(getTagsForItem(newer, "customer")).toEqual(["YILDIZ"]);
+    expect(getTagsForItems([newer], "customer").get(newer)).toEqual(["YILDIZ"]);
+    setItemTags(newer, "customer", getTagsForItem(newer, "customer"));
+    expect(listTags().filter((tag) => /^y/i.test(tag.name))).toEqual(twice);
+  });
+
+  test("with other marks are other tags, and one that nobody has finds nothing", () => {
+    const customer = makeCustomer("Marks", ["Côte", "Cote"]);
+    expect(getTagsForItem(customer.id, "customer")).toEqual(["Cote", "Côte"]);
+    const list = (tags: string) => listCustomers({ page: 1, limit: 100, tags }).total;
+    expect([list("côte"), list("nobody has this"), list("nobody has this,cote")]).toEqual([
+      1, 0, 1,
+    ]);
+  });
+
+  test("come in the order of the alphabet", () => {
+    const customer = makeCustomer("Order", ["Zoll", "Énergie", "dach", "Fuhrpark"]);
+    const order = ["dach", "Énergie", "Fuhrpark", "Zoll"];
+    expect(getTagsForItem(customer.id, "customer")).toEqual(order);
+    const all = listTags().map((tag) => tag.name);
+    expect(all.filter((name) => order.includes(name))).toEqual(order);
   });
 });

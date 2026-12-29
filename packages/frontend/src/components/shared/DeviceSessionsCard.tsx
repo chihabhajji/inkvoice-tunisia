@@ -1,17 +1,25 @@
-import { Smartphone, Trash2 } from "lucide-react";
+import { Globe, Laptop, Smartphone, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { api } from "@/api/client";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { useTranslation } from "@/i18n";
+import { serverTime } from "@/lib/date";
 import { formatApiError } from "@/lib/format-api-error";
 import { formatRelativeTime } from "@/lib/format-relative";
 
 type DeviceSession = Awaited<ReturnType<typeof api.listDeviceSessions>>["data"][number];
 
-/** Mobile app sign-ins for the current user, each revocable. */
+const PLATFORM_LABEL_KEYS: Record<DeviceSession["platform"], string> = {
+  ios: "device_sessions.platform_ios",
+  android: "device_sessions.platform_android",
+  macos: "device_sessions.platform_macos",
+  browser: "device_sessions.platform_browser",
+};
+
+/** Mobile app and browser extension sign-ins for the current user, each revocable. */
 export function DeviceSessionsCard() {
   const { t } = useTranslation();
   const [sessions, setSessions] = useState<DeviceSession[]>([]);
@@ -47,7 +55,7 @@ export function DeviceSessionsCard() {
       <Card className="mt-4">
         <CardHeader>
           <CardTitle className="text-sm">{t("device_sessions.title")}</CardTitle>
-          <p className="text-xs text-muted-foreground mt-1 max-w-md">{t("device_sessions.info")}</p>
+          <CardDescription>{t("device_sessions.info")}</CardDescription>
         </CardHeader>
         <CardContent>
           {sessions.length === 0 ? (
@@ -60,24 +68,24 @@ export function DeviceSessionsCard() {
                   className="flex items-center justify-between gap-3 rounded-md border border-border bg-background/50 p-3"
                 >
                   <div className="flex items-start gap-2 min-w-0">
-                    <Smartphone className="h-4 w-4 mt-0.5 text-muted-foreground shrink-0" />
+                    {s.platform === "browser" ? (
+                      <Globe className="h-4 w-4 mt-0.5 text-muted-foreground shrink-0" />
+                    ) : s.platform === "macos" ? (
+                      <Laptop className="h-4 w-4 mt-0.5 text-muted-foreground shrink-0" />
+                    ) : (
+                      <Smartphone className="h-4 w-4 mt-0.5 text-muted-foreground shrink-0" />
+                    )}
                     <div className="min-w-0">
                       <div className="text-sm font-medium truncate">{s.name}</div>
                       <div className="text-[11px] text-muted-foreground mt-0.5">
-                        {[
-                          s.platform === "ios"
-                            ? t("device_sessions.platform_ios")
-                            : t("device_sessions.platform_android"),
-                          s.model,
-                          s.os_version,
-                        ]
+                        {[t(PLATFORM_LABEL_KEYS[s.platform]), s.model, s.os_version]
                           .filter(Boolean)
                           .join(" · ")}
                       </div>
                       <div className="text-[11px] text-muted-foreground">
                         {s.last_seen_at
                           ? t("device_sessions.last_seen", {
-                              time: formatRelativeTime(new Date(s.last_seen_at).getTime(), t),
+                              time: formatRelativeTime(serverTime(s.last_seen_at), t),
                             })
                           : t("device_sessions.never_seen")}
                       </div>

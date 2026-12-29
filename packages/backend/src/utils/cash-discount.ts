@@ -1,4 +1,6 @@
+import { round2 } from "./currency";
 import { roundMoney } from "./money";
+
 /**
  * Early-payment (cash) discount helpers.
  *
@@ -17,9 +19,7 @@ export function addDays(from: string, days: number): string {
   return d.toISOString().split("T")[0];
 }
 
-export function round2(n: number): number {
-  return Math.round(n * 100) / 100;
-}
+export { round2 };
 
 export interface CashDiscountConfig {
   type?: string | null;

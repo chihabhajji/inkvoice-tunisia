@@ -27,6 +27,11 @@ const SUPPORTED_EVENTS = [
   "invoice.created",
   "invoice.voided",
   "invoice.viewed",
+  "invoice.auto_bill_failed",
+  "payment.received",
+  "quote.accepted",
+  "quote.rejected",
+  "customer.created",
 ] as const;
 
 const webhookSchema = z.object({
@@ -64,6 +69,14 @@ outgoingWebhooks.put("/:id", async (c) => {
   return c.json({ success: true, data: updated });
 });
 
+// A new signing secret. Like the first one, which the answer to a create holds,
+// it is shown this once.
+outgoingWebhooks.post("/:id/secret", (c) => {
+  const secret = webhookService.renewSecret(c.req.param("id"));
+  if (!secret) return c.json({ success: false, error: "Webhook not found" }, 404);
+  return c.json({ success: true, data: { secret } });
+});
+
 outgoingWebhooks.delete("/:id", (c) => {
   const ok = webhookService.deleteWebhook(c.req.param("id"));
   if (!ok) return c.json({ success: false, error: "Webhook not found" }, 404);
@@ -74,6 +87,13 @@ outgoingWebhooks.get("/:id/deliveries", (c) => {
   const limit = Math.min(parseInt(c.req.query("limit") ?? "50", 10) || 50, 200);
   const deliveries = webhookService.listDeliveries(c.req.param("id"), limit);
   return c.json({ success: true, data: deliveries });
+});
+
+// "Send test": one webhook.test event, whatever events the webhook is set up for.
+outgoingWebhooks.post("/:id/test", async (c) => {
+  const delivery = await webhookService.sendTestEvent(c.req.param("id"));
+  if (!delivery) return c.json({ success: false, error: "Webhook not found" }, 404);
+  return c.json({ success: true, data: delivery });
 });
 
 outgoingWebhooks.post("/deliveries/:id/retry", async (c) => {

@@ -1,3 +1,6 @@
+/** The languages the interface comes in, as in the frontend's i18n. */
+export const UI_LANGUAGES = ["en", "tr", "es", "de", "fr"] as const;
+
 export interface User {
   id: string;
   username: string;
@@ -6,8 +9,12 @@ export interface User {
   password_hash: string;
   is_admin: number;
   is_active: number;
-  /** RBAC role ("Owner" | "Admin" | "Accountant" | "Viewer"); null on legacy rows. */
+  /** RBAC role ("Owner" | "Admin" | "Accountant" | "Viewer" | "ExternalAccountant"); null on legacy rows. */
   role: string | null;
+  /** Signed into session JWTs as `sv`; bumped to end them (see middleware/auth.ts). */
+  session_version?: number;
+  /** The interface language they picked (UI_LANGUAGES); null until they pick one. */
+  language: string | null;
   created_at: string;
   updated_at: string;
 }

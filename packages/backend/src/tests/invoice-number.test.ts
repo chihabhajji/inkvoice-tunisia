@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import crypto from "node:crypto";
 import { unlinkSync } from "node:fs";
 import { closeDatabase, getDb, initDatabase } from "../database/connection";
@@ -12,6 +12,9 @@ import {
   generateInvoiceNumber,
   generateQuoteNumber,
   isDraftNumber,
+  nextSequenceError,
+  numberSequence,
+  setNextSequence,
 } from "../utils/invoice-number";
 
 const TEST_DB = "./data/test-invoice-number.db";
@@ -117,6 +120,74 @@ describe("invoice-number pattern tokens", () => {
   });
 });
 
+describe("customer token", () => {
+  test("CUSTOMER is the customer's initials, one letter per word", () => {
+    updateSettings({ invoice_number_pattern: "{CUSTOMER}-{SEQ4}" });
+    expect(generateInvoiceNumber("Acme Widgets Company")).toBe("AWC-0001");
+    expect(generateInvoiceNumber("acme")).toBe("A-0001");
+    expect(generateInvoiceNumber("O'Brien & Sons")).toBe("OBS-0001");
+  });
+
+  test("initials are plain capital letters, at most four", () => {
+    updateSettings({ invoice_number_pattern: "{CUSTOMER}-{SEQ4}" });
+    const initials = (name: string | null) => generateInvoiceNumber(name).replace(/-0001$/, "");
+    expect(initials("Österreich Şeker Çay")).toBe("OSC");
+    expect(initials("O\u0308sterreich")).toBe("O"); // the accent as its own character
+    expect(initials("ışık iletişim Łódź Ørsted")).toBe("IILO");
+    expect(initials("McDonald's Wendy’s")).toBe("MW");
+    expect(initials("Ромашка")).toBe("Р"); // other scripts keep their letters
+    // A long name can't spell the DRAFT- that marks an unsent invoice.
+    expect(initials("Delta Romeo Alpha Foxtrot Tango")).toBe("DRAF");
+    expect(initials("1&1")).toBe("X");
+    expect(initials(null)).toBe("X");
+  });
+
+  test("the next number set in Settings is where every customer starts", () => {
+    updateSettings({ invoice_number_pattern: "{CUSTOMER}-{SEQ4}" });
+    setNextSequence("invoice", 1234);
+    expect(numberSequence("invoice").number).toBe("{CUSTOMER}-1234");
+    expect(generateInvoiceNumber("Acme Widgets Company")).toBe("AWC-1234");
+    expect(generateInvoiceNumber("Beta Ltd")).toBe("BL-1234");
+    getDb().run("DELETE FROM settings WHERE key = 'invoice_number_start'");
+  });
+
+  test("after the sequence, the initials leave it shared by all customers", () => {
+    const custId = crypto.randomBytes(16).toString("hex");
+    getDb().run("INSERT INTO customers (id, name) VALUES (?, ?)", [custId, "Acme"]);
+    getDb().run(
+      "INSERT INTO invoices (id, invoice_number, customer_id, status, issue_date) VALUES (?, 'S-0007-A', ?, 'sent', '2026-01-01')",
+      [crypto.randomBytes(16).toString("hex"), custId],
+    );
+    updateSettings({ invoice_number_pattern: "S-{SEQ4}-{CUSTOMER}" });
+    expect(generateInvoiceNumber("Beta Ltd")).toBe("S-0008-BL");
+    getDb().run("DELETE FROM invoices WHERE customer_id = ?", [custId]);
+    getDb().run("DELETE FROM customers WHERE id = ?", [custId]);
+  });
+
+  test("the sequence counts per customer, like any other prefix", () => {
+    const db = getDb();
+    const custId = crypto.randomBytes(16).toString("hex");
+    db.run("INSERT INTO customers (id, name) VALUES (?, ?)", [custId, "Acme Widgets Company"]);
+    const invId = crypto.randomBytes(16).toString("hex");
+    db.run(
+      "INSERT INTO invoices (id, invoice_number, customer_id, status, issue_date) VALUES (?, ?, ?, 'sent', '2026-01-01')",
+      [invId, "AWC-0001", custId],
+    );
+
+    updateSettings({ invoice_number_pattern: "{CUSTOMER}-{SEQ4}" });
+    expect(generateInvoiceNumber("Acme Widgets Company")).toBe("AWC-0002");
+    expect(generateInvoiceNumber("Beta Ltd")).toBe("BL-0001");
+
+    db.run("DELETE FROM invoices WHERE id = ?", [invId]);
+    db.run("DELETE FROM customers WHERE id = ?", [custId]);
+  });
+
+  test("without a customer the token stays, as in a Settings preview", () => {
+    updateSettings({ invoice_number_pattern: "{CUSTOMER}-{SEQ4}" });
+    expect(generateInvoiceNumber()).toBe("{CUSTOMER}-0001");
+  });
+});
+
 describe("sequence rollover and isolation", () => {
   test("sequence resets when prefix differs (e.g. year change)", () => {
     const db = getDb();
@@ -145,6 +216,30 @@ describe("draft and quote/credit-note numbers", () => {
     const n = generateDraftNumber();
     expect(n).toMatch(/^DRAFT-[0-9a-f]{6}$/);
     expect(isDraftNumber(n)).toBe(true);
+  });
+
+  test("generateDraftNumber draws again when an invoice has the number", () => {
+    const db = getDb();
+    const customer = db
+      .query("INSERT INTO customers (name) VALUES ('Drawn Twice') RETURNING id")
+      .get() as {
+      id: string;
+    };
+    db.run(
+      "INSERT INTO invoices (invoice_number, customer_id, status, issue_date) VALUES ('DRAFT-abc123', ?, 'draft', '2026-12-23')",
+      [customer.id],
+    );
+    const draw = spyOn(crypto, "randomBytes");
+    for (const hex of ["abc123", "abc123", "abc124"])
+      draw.mockImplementationOnce((() => Buffer.from(hex, "hex")) as typeof crypto.randomBytes);
+    try {
+      expect(generateDraftNumber()).toBe("DRAFT-abc124");
+      expect(draw).toHaveBeenCalledTimes(3);
+    } finally {
+      draw.mockRestore();
+      db.run("DELETE FROM invoices WHERE customer_id = ?", [customer.id]);
+      db.run("DELETE FROM customers WHERE id = ?", [customer.id]);
+    }
   });
 
   test("isDraftNumber distinguishes drafts from real numbers", () => {
@@ -312,5 +407,70 @@ describe("credit note number pattern", () => {
 
     db.run("DELETE FROM invoices WHERE id IN (?, ?)", ids);
     db.run("DELETE FROM customers WHERE id = ?", [custId]);
+  });
+});
+
+describe("next number", () => {
+  const yyyy = String(new Date().getFullYear());
+
+  afterEach(() => {
+    getDb().run("DELETE FROM settings WHERE key LIKE '%_number_start'");
+  });
+
+  test("continues from the sequence someone set, then counts on", () => {
+    const db = getDb();
+    const custId = crypto.randomBytes(16).toString("hex");
+    db.run("INSERT INTO customers (id, name) VALUES (?, ?)", [custId, "NextNumberTest"]);
+    updateSettings({ invoice_number_pattern: "NX-{YYYY}-{SEQ4}" });
+
+    expect(nextSequenceError("invoice", 457)).toBeNull();
+    setNextSequence("invoice", 457);
+    expect(numberSequence("invoice")).toEqual({ number: `NX-${yyyy}-0457`, next: 457, min: 1 });
+    const first = generateInvoiceNumber();
+    expect(first).toBe(`NX-${yyyy}-0457`);
+
+    const invId = crypto.randomBytes(16).toString("hex");
+    db.run(
+      "INSERT INTO invoices (id, invoice_number, customer_id, status, issue_date) VALUES (?, ?, ?, 'sent', ?)",
+      [invId, first, custId, `${yyyy}-01-01`],
+    );
+    expect(generateInvoiceNumber()).toBe(`NX-${yyyy}-0458`);
+    // Numbers in use can't be handed out again.
+    expect(nextSequenceError("invoice", 400)).toBe(
+      "must be at least 458, lower numbers are already in use",
+    );
+
+    db.run("DELETE FROM invoices WHERE id = ?", [invId]);
+    db.run("DELETE FROM customers WHERE id = ?", [custId]);
+  });
+
+  test("only counts under the prefix it was set for", () => {
+    updateSettings({ invoice_number_pattern: "OLD-{SEQ4}" });
+    setNextSequence("invoice", 90);
+    expect(generateInvoiceNumber()).toBe("OLD-0090");
+    updateSettings({ invoice_number_pattern: "NEW-{SEQ4}" });
+    expect(generateInvoiceNumber()).toBe("NEW-0001");
+  });
+
+  test("is set per document type", () => {
+    updateSettings({ quote_number_pattern: "QX-{SEQ}", credit_note_number_pattern: "CX-{SEQ}" });
+    setNextSequence("quote", 12);
+    expect(generateQuoteNumber()).toBe("QX-12");
+    expect(generateCreditNoteNumber()).toBe("CX-1");
+  });
+
+  test("previews a pattern before it is saved, at a given sequence", () => {
+    expect(numberSequence("invoice", "P-{YYYY}-{SEQ5}", 3)).toEqual({
+      number: `P-${yyyy}-00003`,
+      next: 3,
+      min: 1,
+    });
+    // An empty pattern means the default one.
+    expect(numberSequence("quote", "").number).toBe(`QT-${yyyy}-0001`);
+  });
+
+  test("a pattern without {SEQ} has no sequence to set", () => {
+    expect(numberSequence("invoice", "R-{RAND4}")).toMatchObject({ next: null, min: null });
+    expect(nextSequenceError("invoice", 5, "R-{RAND4}")).toContain("no {SEQ} token");
   });
 });

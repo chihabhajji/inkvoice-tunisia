@@ -1,3 +1,16 @@
+import type { PortalQuote } from "@/components/portal/PortalQuotes";
+import type { CsvImportResource } from "@/lib/csv-samples";
+import type { CustomField, CustomFieldInput, FieldPlace, FieldType } from "@/lib/custom-fields";
+import type { CustomerFile, InvoiceFile } from "@/lib/invoice-files";
+import type { InvoiceMessage, MessageEmail, MessageNotice } from "@/lib/invoice-messages";
+import type { PaymentConfirmation } from "@/lib/payment-confirmation";
+import type { PortalDownload } from "@/lib/portal-payment";
+import type { QuoteKind } from "@/lib/quote-kind";
+import { isJson, readAgain } from "@/lib/read-again";
+import type { ReleaseNotes } from "@/lib/release-notes";
+import type { SentStatement } from "@/lib/statement-log";
+import type { UpdateCheck } from "@/lib/update-check";
+import type { WriteOffKind } from "@/lib/write-off";
 import type {
   AccountInput,
   Bank,
@@ -12,8 +25,13 @@ import type { PaginatedResponse } from "../../../backend/src/types/common";
 
 const API_BASE = "/api/v1";
 
+// A 401 here is about what was typed, not about a session that ended.
+const SIGN_IN_PATHS = new Set(["/auth/login", "/auth/login/verify"]);
+
 let authToken: string | null = null;
-let onUnauthorized: (() => void) | null = null;
+let onUnauthorized: ((changing: boolean) => void) | null = null;
+// Requests that change something and have no answer yet.
+let changesRunning = 0;
 let onUpgradeRequired: ((message: string) => void) | null = null;
 
 export function setAuthToken(token: string | null) {
@@ -24,7 +42,8 @@ export function getAuthToken(): string | null {
   return authToken;
 }
 
-export function setOnUnauthorized(callback: () => void) {
+/** Called when the session has ended. `changing`: something was just being saved or done. */
+export function setOnUnauthorized(callback: (changing: boolean) => void) {
   onUnauthorized = callback;
 }
 
@@ -33,30 +52,56 @@ export function setOnUpgradeRequired(callback: (message: string) => void) {
 }
 
 /**
- * Low-level request helper (auth header, 401/402 handling, error shaping).
- * Exported so a downstream overlay can build additional API methods on the
- * same machinery.
+ * A fetch with the session. An answer of 401 means that it has ended, except
+ * to a sign-in, and the app hears of it (stores/auth.store.ts).
  */
-export async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+export async function sessionFetch(path: string, options: RequestInit = {}): Promise<Response> {
   const headers: Record<string, string> = {
     ...(options.headers as Record<string, string>),
   };
 
-  if (authToken) {
-    headers.Authorization = `Bearer ${authToken}`;
+  const sent = authToken;
+  if (sent) {
+    headers.Authorization = `Bearer ${sent}`;
   }
 
   if (!(options.body instanceof FormData)) {
     headers["Content-Type"] = "application/json";
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-    credentials: "include",
-  });
+  const changing = (options.method ?? "GET").toUpperCase() !== "GET";
+  if (changing) changesRunning++;
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, { ...options, headers, credentials: "include" });
+  } finally {
+    if (changing) changesRunning--;
+  }
 
-  const ct = res.headers.get("content-type") || "";
+  // A late answer to a request of the session before says nothing about this one.
+  if (res.status === 401 && !SIGN_IN_PATHS.has(path) && sent === authToken) {
+    authToken = null;
+    onUnauthorized?.(changing || changesRunning > 0);
+  }
+  return res;
+}
+
+/** `sessionFetch` that asks again when a read meets a short gap. */
+export function steadyFetch(path: string, options: RequestInit = {}): Promise<Response> {
+  const send = () => sessionFetch(path, options);
+  return (options.method ?? "GET").toUpperCase() === "GET"
+    ? readAgain(send, options.signal)
+    : send();
+}
+
+/**
+ * Low-level request helper (auth header, 401/402 handling, error shaping).
+ * Exported so a downstream overlay can build additional API methods on the
+ * same machinery.
+ */
+export async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const res = await steadyFetch(path, options);
+
   let data: {
     success?: boolean;
     error?: string;
@@ -66,7 +111,7 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
     upgrade?: boolean;
   } = {};
 
-  if (ct.includes("application/json")) {
+  if (isJson(res)) {
     try {
       data = (await res.json()) as typeof data;
     } catch {
@@ -77,10 +122,6 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
   if (res.status === 401) {
     const msg =
       typeof data.error === "string" && data.error.length > 0 ? data.error : "Unauthorized";
-    if (path !== "/auth/login") {
-      authToken = null;
-      if (onUnauthorized) onUnauthorized();
-    }
     throw new ApiError(msg, 401, data.errors, data.code);
   }
 
@@ -95,7 +136,7 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
   if (!res.ok) {
     const msg =
       typeof data.error === "string" && data.error.length > 0 ? data.error : "Request failed";
-    throw new ApiError(msg, res.status, data.errors, data.code);
+    throw new ApiError(msg, res.status, data.errors, data.code, data.data);
   }
 
   return data as T;
@@ -106,6 +147,7 @@ export type ApiErrorCode =
   | "VALIDATION_FAILED"
   | "FORBIDDEN"
   | "UNAUTHORIZED"
+  | "INVALID_CREDENTIALS"
   | "CONFLICT"
   | "RATE_LIMITED"
   | "PAYLOAD_TOO_LARGE"
@@ -117,13 +159,200 @@ export class ApiError extends Error {
   errors?: Record<string, string[]>;
   /** Stable error category from the backend (`NOT_FOUND`, `VALIDATION_FAILED`, …). May be absent on legacy endpoints. */
   code?: string;
+  /** What some refusals carry along, such as the challenge of a two-factor sign-in. */
+  data?: unknown;
 
-  constructor(message: string, status: number, errors?: Record<string, string[]>, code?: string) {
+  constructor(
+    message: string,
+    status: number,
+    errors?: Record<string, string[]>,
+    code?: string,
+    data?: unknown,
+  ) {
     super(message);
     this.status = status;
     this.errors = errors;
     this.code = code;
+    this.data = data;
   }
+}
+
+/** Whether nothing answered, or only a proxy, whose words are not the app's: see `isAway`. */
+export const isUnreachable = (err: unknown) =>
+  !(err instanceof ApiError) ||
+  ([404, 502, 503].includes(err.status) && err.message === "Request failed");
+
+/** Why one invoice or customer of a batch was not changed, as ApiError has it. */
+interface BatchError {
+  id: string;
+  reason: string;
+  code?: string;
+  data?: unknown;
+}
+
+export interface TwoFactorStatus {
+  enabled: boolean;
+  enabled_at: string | null;
+  recovery_codes_left: number;
+}
+
+export interface TwoFactorSetup {
+  /** The key, to type into the app instead of scanning. */
+  secret: string;
+  otpauth_url: string;
+  /** The QR code as a data URI. */
+  qr_code: string;
+}
+
+export type InvoiceStatus =
+  | "draft"
+  | "sent"
+  | "paid"
+  | "partially_paid"
+  | "overdue"
+  | "written_off"
+  | "voided"
+  | "complete";
+
+export interface InvoiceCounts {
+  /** Invoices that match the filters, per status. A status filter is not applied. */
+  by_status: Record<InvoiceStatus, number>;
+  /** Everything outside the trash, with no filter applied. */
+  totals: { invoices: number; credit_notes: number };
+}
+
+export type QuoteStatus = "draft" | "sent" | "accepted" | "rejected" | "expired" | "converted";
+
+export interface QuoteCounts {
+  /** Quotes that match the filters, per status. A status filter is not applied. */
+  by_status: Record<QuoteStatus, number>;
+  /** Every quote and pro forma invoice outside the trash, with no filter applied. */
+  total: number;
+  /** The same per kind. */
+  by_kind: Record<QuoteKind, number>;
+}
+
+export interface ExpenseCounts {
+  /** Matching expenses by where they stand on re-billing; the groups never overlap. */
+  by_billing: { not_billable: number; unbilled: number; billed: number };
+  /** Every expense, with no filter applied. */
+  total: number;
+}
+
+/** A schedule that adds an expense every so often. */
+export interface RecurringExpense {
+  id: string;
+  vendor: string | null;
+  category: string | null;
+  description: string | null;
+  /** Before tax. */
+  amount: number;
+  /** With the tax its next expense gets. */
+  total: number;
+  tax_id: string | null;
+  tax_name: string | null;
+  currency: string;
+  customer_id: string | null;
+  customer_name: string | null;
+  is_billable: number;
+  notes: string | null;
+  frequency: string;
+  interval_value: number;
+  next_run_date: string;
+  /** The day of the month it started on. */
+  run_day: number;
+  end_date: string | null;
+  status: "active" | "paused" | "completed";
+  total_generated: number;
+}
+
+export interface ProductCounts {
+  /** Products that match the search, per category name. */
+  by_category: Record<string, number>;
+  /** Every product, with no filter applied. */
+  total: number;
+}
+
+/** The email a send starts from, as it would go out now. */
+/** The documents that number themselves from a pattern. */
+export type NumberKind = "invoice" | "quote" | "proforma" | "credit_note";
+
+/** The subject and body of each email that can be rewritten. */
+export type BuiltInEmails = Record<
+  "invoice" | "quote" | "payment",
+  { subject: string; body: string }
+>;
+
+export interface NumberPreview {
+  number: string;
+  /** The sequence in the number; null when the pattern has no {SEQ} token. */
+  next: number | null;
+  /** The lowest the next sequence can be set to. */
+  min: number | null;
+}
+
+export interface EmailDraft {
+  /** The number the email shows: for a draft invoice, the number sending gives it. */
+  number: string;
+  subject: string;
+  /** The plain-text body. */
+  body: string;
+  /** Invoices only: the e-invoice file the email attaches unless left out. */
+  /** The document as a PDF, when the server has a renderer; null when it can't attach one. */
+  pdf_file?: { name: string } | null;
+  /** Invoices only: the files for the customer. All go along unless `attachment_ids` names some. */
+  files?: { id: string; name: string; size: number }[];
+  /** The global BCC setting the send will add; empty when none is set. */
+  global_bcc?: string[];
+  /** The labels of required custom fields that are still empty. */
+  missing_fields?: string[];
+}
+
+/** Who automatic statements would reach, when they go out next, and how the latest run went. */
+export interface StatementScheduleStatus {
+  preview: { from: string; to: string; customers: number; without_email: number };
+  next_run: string;
+  last_run: {
+    date: string;
+    from: string;
+    to: string;
+    sent: number;
+    failed: number;
+    /** The first five. */
+    failed_customers: { id: string; name: string }[];
+  } | null;
+}
+
+export interface SepaSetupCheck {
+  sepa_active: boolean | null;
+  webhooks_checked: boolean;
+  missing_events: string[];
+}
+
+/** What the card fee settings say about a place, and what is missing for a fee there. */
+export interface CardFeeStatus {
+  has_key: boolean;
+  /** The highest percent there; null where a fee is not allowed. */
+  limit: number | null;
+  problem: "country" | "state_missing" | "state" | "company_name" | null;
+  /** Whether invoices show a way to pay without the fee. */
+  free_way: boolean;
+  webhooks_checked: boolean;
+  missing_events: string[];
+}
+
+export interface PayableInvoice {
+  id: string;
+  invoice_number: string;
+  issue_date: string;
+  due_date: string | null;
+  status: string;
+  currency: string;
+  total: number;
+  balance: number;
+  /** What settles it with the early-payment discount it offers, and the last day of that. */
+  reduced: number | null;
+  reduced_until: string | null;
 }
 
 export const api = {
@@ -184,6 +413,24 @@ export const api = {
       body: JSON.stringify({ username, password }),
     }),
 
+  /** The second step of a sign-in: a code from the authenticator app, or a recovery code. */
+  verifyLogin: (challenge: string, code: string) =>
+    request<{
+      success: boolean;
+      data: {
+        token: string;
+        user: {
+          id: string;
+          username: string;
+          email: string | null;
+          display_name: string | null;
+          is_admin: boolean;
+        };
+        /** Only after a recovery code. */
+        recovery_codes_left?: number;
+      };
+    }>("/auth/login/verify", { method: "POST", body: JSON.stringify({ challenge, code }) }),
+
   logout: () => request("/auth/logout", { method: "POST" }),
 
   getMe: () =>
@@ -198,6 +445,26 @@ export const api = {
         permissions: { resource: string; action: string }[];
       };
     }>("/auth/me"),
+
+  // The signed-in user's own interface language, for every role
+  setMyLanguage: (language: string) =>
+    request("/auth/me", { method: "PUT", body: JSON.stringify({ language }) }),
+
+  // Whether a newer release exists (admin only; cached server-side)
+  getUpdateCheck: () => request<{ success: boolean; data: UpdateCheck }>("/settings/update-check"),
+
+  // Release notes for What's new (any signed-in user; read from GitHub and cached server-side)
+  getReleaseNotes: () => request<{ success: boolean; data: ReleaseNotes }>("/release-notes"),
+
+  // What the workspace's Stripe account still lacks for SEPA Direct Debit (admin only)
+  checkSepaSetup: () =>
+    request<{ success: boolean; data: SepaSetupCheck }>("/settings/stripe-sepa-check"),
+
+  // Whether a card fee is possible in a place, as the address fields have it (admin only)
+  getCardFee: (country: string, state: string) =>
+    request<{ success: boolean; data: CardFeeStatus }>(
+      `/settings/card-fee?${new URLSearchParams({ country, state })}`,
+    ),
 
   // Dashboard
   getDashboardStats: () => request<{ success: boolean; data: any }>("/dashboard/stats"),
@@ -217,6 +484,11 @@ export const api = {
     const query = params ? `?${new URLSearchParams(params).toString()}` : "";
     return request<{ success: boolean; data: any }>(`/invoices${query}`);
   },
+  /** How many invoices each status tab holds under the list's other filters. */
+  getInvoiceCounts: (params?: Record<string, string>) => {
+    const query = params ? `?${new URLSearchParams(params).toString()}` : "";
+    return request<{ success: boolean; data: InvoiceCounts }>(`/invoices/counts${query}`);
+  },
   getInvoice: (id: string) => request<{ success: boolean; data: any }>(`/invoices/${id}`),
   createInvoice: (data: any) =>
     request<{ success: boolean; data: any }>("/invoices", {
@@ -235,8 +507,52 @@ export const api = {
     request<{ success: boolean; data: any }>(`/invoices/${id}/unpublish`, { method: "POST" }),
   voidInvoice: (id: string) =>
     request<{ success: boolean; data: any }>(`/invoices/${id}/void`, { method: "POST" }),
-  markPaid: (id: string) =>
-    request<{ success: boolean; data: any }>(`/invoices/${id}/mark-paid`, { method: "POST" }),
+  /** Writes off all that is open; the server works out the amount. */
+  writeOffInvoice: (id: string, data: { kind: WriteOffKind; date?: string; note?: string }) =>
+    request<{ success: boolean; data: any }>(`/invoices/${id}/write-off`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  undoWriteOff: (id: string) =>
+    request<{ success: boolean; data: any }>(`/invoices/${id}/write-off`, { method: "DELETE" }),
+  /** Takes back that the money for a credit note went back to the customer. */
+  undoRefund: (id: string) =>
+    request<{ success: boolean; data: any }>(`/invoices/${id}/refund`, { method: "DELETE" }),
+  setInvoiceRate: (id: string, exchangeRate: number) =>
+    request<{ success: boolean; data: any }>(`/invoices/${id}/exchange-rate`, {
+      method: "PUT",
+      body: JSON.stringify({ exchange_rate: exchangeRate }),
+    }),
+  /** One rate for the invoices in a currency that count 1:1 in Reports, By currency. */
+  setMissingRates: (body: {
+    currency: string;
+    exchange_rate: number;
+    date_from?: string;
+    date_to?: string;
+  }) =>
+    request<{ success: boolean; data: { updated: number } }>("/invoices/exchange-rate", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  disputeInvoice: (id: string, note?: string) =>
+    request<{ success: boolean; data: any }>(`/invoices/${id}/dispute`, {
+      method: "POST",
+      body: JSON.stringify({ note }),
+    }),
+  endDispute: (id: string) =>
+    request<{ success: boolean; data: any }>(`/invoices/${id}/dispute`, { method: "DELETE" }),
+  /** `sendConfirmation` emails the customer or not; left out, the setting decides. */
+  markPaid: (id: string, sendConfirmation?: boolean) =>
+    request<{ success: boolean; data: any; confirmation?: PaymentConfirmation | null }>(
+      `/invoices/${id}/mark-paid`,
+      { method: "POST", body: JSON.stringify({ send_confirmation: sendConfirmation }) },
+    ),
+  /** Marks a credit note as paid, with the day its money went back to the customer and how, if known. */
+  markRefunded: (id: string, refundedOn: string, method?: string) =>
+    request<{ success: boolean; data: any }>(`/invoices/${id}/mark-paid`, {
+      method: "POST",
+      body: JSON.stringify({ refunded_on: refundedOn, refund_method: method }),
+    }),
   markComplete: (id: string) =>
     request<{ success: boolean; data: any }>(`/invoices/${id}/mark-complete`, { method: "POST" }),
   markSent: (id: string) =>
@@ -259,34 +575,102 @@ export const api = {
     }),
   getNextInvoiceNumber: () =>
     request<{ success: boolean; data: { number: string } }>("/invoices/next-number"),
-  createCreditNote: (id: string) =>
-    request<{ success: boolean; data: any }>(`/invoices/${id}/credit-note`, { method: "POST" }),
+  /** A draft credit note: the whole invoice, or the given lines and quantities. */
+  createCreditNote: (
+    id: string,
+    body?: { items?: { item_id: string; quantity: number }[]; reason?: string },
+  ) =>
+    request<{ success: boolean; data: any }>(`/invoices/${id}/credit-note`, {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
   listCreditNotes: (id: string) =>
     request<{ success: boolean; data: any }>(`/invoices/${id}/credit-notes`),
   recordPayment: (id: string, data: any) =>
-    request<{ success: boolean; data: any }>(`/invoices/${id}/payments`, {
+    request<{ success: boolean; data: any; confirmation?: PaymentConfirmation | null }>(
+      `/invoices/${id}/payments`,
+      { method: "POST", body: JSON.stringify(data) },
+    ),
+  listPayments: (id: string) =>
+    request<{ success: boolean; data: any }>(`/invoices/${id}/payments`),
+  /** A combined payment is removed from every invoice it covered. */
+  deletePayment: (invoiceId: string, paymentId: string) =>
+    request(`/invoices/${invoiceId}/payments/${paymentId}`, { method: "DELETE" }),
+  sendPaymentConfirmation: (invoiceId: string, paymentId: string) =>
+    request(`/invoices/${invoiceId}/payments/${paymentId}/send-confirmation`, { method: "POST" }),
+  /** A customer's invoices that can take a payment, oldest first. */
+  listPayableInvoices: (customerId: string, currency?: string) =>
+    request<{ success: boolean; data: PayableInvoice[] }>(
+      `/invoices/payable?customer_id=${encodeURIComponent(customerId)}${
+        currency ? `&currency=${encodeURIComponent(currency)}` : ""
+      }`,
+    ),
+  /** One payment that covers several invoices of one customer. */
+  recordGroupPayment: (data: {
+    payment_date: string;
+    method?: string;
+    reference?: string;
+    notes?: string;
+    allocations: { invoice_id: string; amount: number }[];
+    /** Whether to email the customer about each payment. Left out, the setting decides. */
+    send_confirmation?: boolean;
+  }) =>
+    request<{ success: boolean; data: any }>("/invoices/group-payments", {
       method: "POST",
       body: JSON.stringify(data),
     }),
-  listPayments: (id: string) =>
-    request<{ success: boolean; data: any }>(`/invoices/${id}/payments`),
-  deletePayment: (invoiceId: string, paymentId: string) =>
-    request(`/invoices/${invoiceId}/payments/${paymentId}`, { method: "DELETE" }),
+  getInvoiceEmailDraft: (id: string) =>
+    request<{ success: boolean; data: EmailDraft }>(`/invoices/${id}/email-draft`, {
+      method: "POST",
+    }),
   sendInvoice: (
     id: string,
     data?: {
       to?: string;
-      cc?: string[];
+      cc?: string;
+      bcc?: string;
       subject?: string;
       message?: string;
+      body?: string;
+      preview_number?: string;
       from?: string;
       reply_to?: string;
+      attach_pdf?: boolean;
+      attachment_ids?: string[];
     },
   ) =>
     request<{ success: boolean; data: any }>(`/invoices/${id}/send`, {
       method: "POST",
       body: JSON.stringify(data || {}),
     }),
+  /** `recurring` says that a schedule repeats the invoice, and its files with it. */
+  listInvoiceFiles: (id: string) =>
+    request<{ success: boolean; data: InvoiceFile[]; recurring?: boolean }>(
+      `/invoices/${id}/attachments`,
+    ),
+  /** Adds a photo or a PDF to an invoice. The customer may have it until `updateInvoiceFile` says no. */
+  addInvoiceFile: (id: string, file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return request<{ success: boolean; data: InvoiceFile }>(`/invoices/${id}/attachments`, {
+      method: "POST",
+      body: form,
+    });
+  },
+  updateInvoiceFile: (
+    id: string,
+    fileId: string,
+    change: { file_name?: string; for_customer?: boolean },
+  ) =>
+    request<{ success: boolean; data: InvoiceFile }>(`/invoices/${id}/attachments/${fileId}`, {
+      method: "PATCH",
+      body: JSON.stringify(change),
+    }),
+  deleteInvoiceFile: (id: string, fileId: string) =>
+    request<{ success: boolean }>(`/invoices/${id}/attachments/${fileId}`, { method: "DELETE" }),
+  /** An invoice's file: shown by the browser, or saved when `download` is set. */
+  invoiceFileUrl: (id: string, fileId: string, download = false) =>
+    `${API_BASE}/invoices/${id}/attachments/${fileId}${download ? "?download=1" : ""}`,
   testEmail: (to: string) =>
     request<{ success: boolean; data: any }>("/settings/test-email", {
       method: "POST",
@@ -298,7 +682,18 @@ export const api = {
     const query = params ? `?${new URLSearchParams(params).toString()}` : "";
     return request<{ success: boolean; data: any }>(`/customers${query}`);
   },
+  /** The size of the whole customer list. */
+  getCustomerCounts: () =>
+    request<{ success: boolean; data: { total: number } }>("/customers/counts"),
   getCustomer: (id: string) => request<{ success: boolean; data: any }>(`/customers/${id}`),
+  /** The next invoice number of a customer with this name; null without a sequence per customer. */
+  previewCustomerNumber: (name: string, next?: string) => {
+    const params = new URLSearchParams({ name });
+    if (next) params.set("next", next);
+    return request<{ success: boolean; data: NumberPreview | null }>(
+      `/customers/number-preview?${params}`,
+    );
+  },
   createCustomer: (data: any) =>
     request<{ success: boolean; data: any }>("/customers", {
       method: "POST",
@@ -336,26 +731,24 @@ export const api = {
       { method: "DELETE" },
     ),
   getInvoiceComments: (invoiceId: string) =>
-    request<{
-      success: boolean;
-      data: {
-        id: string;
-        author_type: string;
-        author_name: string;
-        body: string;
-        created_at: string;
-      }[];
-    }>(`/invoices/${invoiceId}/comments`),
+    request<{ success: boolean; data: InvoiceMessage[]; notice: MessageNotice }>(
+      `/invoices/${invoiceId}/comments`,
+    ),
   postInvoiceComment: (invoiceId: string, body: string) =>
-    request<{ success: boolean; data: any }>(`/invoices/${invoiceId}/comments`, {
-      method: "POST",
-      body: JSON.stringify({ body }),
-    }),
+    request<{ success: boolean; data: InvoiceMessage & { email: MessageEmail } }>(
+      `/invoices/${invoiceId}/comments`,
+      { method: "POST", body: JSON.stringify({ body }) },
+    ),
 
   // Products
   listProducts: (params?: Record<string, string>) => {
     const query = params ? `?${new URLSearchParams(params).toString()}` : "";
     return request<{ success: boolean; data: any }>(`/products${query}`);
+  },
+  /** How many products each category tab holds under the search. */
+  getProductCounts: (params?: Record<string, string>) => {
+    const query = params ? `?${new URLSearchParams(params).toString()}` : "";
+    return request<{ success: boolean; data: ProductCounts }>(`/products/counts${query}`);
   },
   getProduct: (id: string) => request<{ success: boolean; data: any }>(`/products/${id}`),
   createProduct: (data: any) =>
@@ -381,7 +774,16 @@ export const api = {
     const query = params ? `?${new URLSearchParams(params).toString()}` : "";
     return request<{ success: boolean; data: any }>(`/expenses${query}`);
   },
+  /** How many expenses each tab holds under the list's other filters. */
+  getExpenseCounts: (params?: Record<string, string>) => {
+    const query = params ? `?${new URLSearchParams(params).toString()}` : "";
+    return request<{ success: boolean; data: ExpenseCounts }>(`/expenses/counts${query}`);
+  },
   getExpense: (id: string) => request<{ success: boolean; data: any }>(`/expenses/${id}`),
+  getExpenseSuggestions: () =>
+    request<{ success: boolean; data: { categories: string[]; vendors: string[] } }>(
+      "/expenses/suggestions",
+    ),
   createExpense: (data: any) =>
     request<{ success: boolean; data: any }>("/expenses", {
       method: "POST",
@@ -397,11 +799,56 @@ export const api = {
     request<{ success: boolean; data: { invoice_id: string } }>(`/expenses/${id}/rebill`, {
       method: "POST",
     }),
+  rebillExpenses: (ids: string[]) =>
+    request<{ success: boolean; data: { invoice_ids: string[] } }>("/expenses/rebill", {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    }),
   batchExpenses: (ids: string[], action: string) =>
     request<{
       success: boolean;
       data: { succeeded: number; failed: number; errors: { id: string; reason: string }[] };
     }>("/expenses/batch", { method: "POST", body: JSON.stringify({ ids, action }) }),
+  listRecurringExpenses: () =>
+    request<{ success: boolean; data: RecurringExpense[] }>("/recurring-expenses"),
+  getRecurringExpense: (id: string) =>
+    request<{ success: boolean; data: RecurringExpense }>(`/recurring-expenses/${id}`),
+  /** Repeats the expense `expense_id`, which is then the first one of the schedule. */
+  repeatExpense: (data: {
+    expense_id: string;
+    frequency: string;
+    interval_value: number;
+    end_date: string | null;
+  }) =>
+    request<{ success: boolean; data: RecurringExpense }>("/recurring-expenses", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  updateRecurringExpense: (id: string, data: any) =>
+    request<{ success: boolean; data: RecurringExpense }>(`/recurring-expenses/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
+  pauseRecurringExpense: (id: string) =>
+    request(`/recurring-expenses/${id}/pause`, { method: "POST" }),
+  resumeRecurringExpense: (id: string) =>
+    request(`/recurring-expenses/${id}/resume`, { method: "POST" }),
+  deleteRecurringExpense: (id: string) =>
+    request(`/recurring-expenses/${id}`, { method: "DELETE" }),
+  /** Attaches the receipt file (a photo or a PDF) to an expense, replacing the one it had. */
+  uploadExpenseReceipt: (id: string, file: File) => {
+    const formData = new FormData();
+    formData.append("file", file);
+    return request<{ success: boolean; data: any }>(`/expenses/${id}/receipt`, {
+      method: "POST",
+      body: formData,
+    });
+  },
+  deleteExpenseReceipt: (id: string) =>
+    request<{ success: boolean; data: any }>(`/expenses/${id}/receipt`, { method: "DELETE" }),
+  /** The receipt file: shown by the browser, or saved when `download` is set. */
+  expenseReceiptUrl: (id: string, download = false) =>
+    `${API_BASE}/expenses/${id}/receipt${download ? "?download=1" : ""}`,
 
   // Product Categories & Units
   listProductCategories: () => request<{ success: boolean; data: any }>("/products/categories"),
@@ -444,13 +891,28 @@ export const api = {
     }),
   deleteTaxDefinition: (id: string) => request(`/tax-definitions/${id}`, { method: "DELETE" }),
 
-  // Settings
+  // The part of Settings every role may read: currency, formats and what a new document starts with
+  getWorkspaceDefaults: () =>
+    request<{ success: boolean; data: Record<string, string> }>("/workspace-defaults"),
+
+  // Settings (owners and Admins)
   getSettings: () => request<{ success: boolean; data: Record<string, string> }>("/settings"),
   updateSettings: (data: Record<string, string>) =>
     request<{ success: boolean; data: Record<string, string> }>("/settings", {
       method: "PUT",
       body: JSON.stringify(data),
     }),
+  /** The number a numbering pattern gives next, at `next` or where its sequence stands. */
+  previewNumber: (kind: NumberKind, pattern: string, next?: string) => {
+    const params = new URLSearchParams({ kind, pattern });
+    if (next) params.set("next", next);
+    return request<{ success: boolean; data: NumberPreview }>(`/settings/number-preview?${params}`);
+  },
+  /** The built-in emails that a saved template takes the place of, with their variables. */
+  getBuiltInEmails: (language: string) =>
+    request<{ success: boolean; data: BuiltInEmails }>(
+      `/settings/email-templates?${new URLSearchParams({ language })}`,
+    ),
   uploadLogo: (file: File) => {
     const formData = new FormData();
     formData.append("logo", file);
@@ -512,6 +974,13 @@ export const api = {
       body: JSON.stringify(data),
     }),
   deleteUser: (id: string) => request(`/users/${id}`, { method: "DELETE" }),
+  /** For somebody who lost the phone and the recovery codes; never for yourself. */
+  turnOffUserTwoFactor: (id: string) => request(`/users/${id}/two-factor`, { method: "DELETE" }),
+  /** Email an invited user a new link to choose a password. */
+  inviteUser: (id: string) =>
+    request<{ success: boolean; data: { email: string } }>(`/users/${id}/invite`, {
+      method: "POST",
+    }),
   updateUserPermissions: (id: string, permissions: { resource: string; action: string }[]) =>
     request(`/users/${id}/permissions`, { method: "PUT", body: JSON.stringify({ permissions }) }),
 
@@ -524,6 +993,19 @@ export const api = {
         demo_credentials: { username: string; password: string } | null;
         oidc_enabled: boolean;
         oidc_provider_name: string | null;
+        /** The install-wide color theme. Absent on servers older than the setting. */
+        default_palette?: string;
+        /** The date and number formats from Settings. Absent on older servers. */
+        display_formats?: { date_format: string | null; number_format: string | null };
+        /** Sign-in options; password_reset is absent on older servers. */
+        auth?: { password_reset?: boolean };
+        /**
+         * Optional server features; pdf_download means GET .../pdf routes print PDFs,
+         * backup_import that backups of other apps can be imported.
+         */
+        features?: { pdf_download?: boolean; backup_import?: boolean };
+        /** The largest files the server takes, in bytes. Absent on older servers. */
+        limits?: { backup_import_bytes: number; backup_import_database_bytes: number };
       };
     }>("/public/config"),
   getPublicInvoice: (shareToken: string) =>
@@ -541,25 +1023,25 @@ export const api = {
   batchTrashInvoices: (ids: string[], action: string) =>
     request<{
       success: boolean;
-      data: { succeeded: number; failed: number; errors: { id: string; reason: string }[] };
+      data: { succeeded: number; failed: number; errors: BatchError[] };
     }>("/invoices/trash/batch", {
       method: "POST",
       body: JSON.stringify({ ids, action }),
     }),
 
   // Batch operations
-  batchInvoices: (ids: string[], action: string) =>
+  batchInvoices: (ids: string[], action: string, sendConfirmation?: boolean) =>
     request<{
       success: boolean;
-      data: { succeeded: number; failed: number; errors: { id: string; reason: string }[] };
+      data: { succeeded: number; failed: number; errors: BatchError[] };
     }>("/invoices/batch", {
       method: "POST",
-      body: JSON.stringify({ ids, action }),
+      body: JSON.stringify({ ids, action, send_confirmation: sendConfirmation }),
     }),
   batchCustomers: (ids: string[], action: string) =>
     request<{
       success: boolean;
-      data: { succeeded: number; failed: number; errors: { id: string; reason: string }[] };
+      data: { succeeded: number; failed: number; errors: BatchError[] };
     }>("/customers/batch", {
       method: "POST",
       body: JSON.stringify({ ids, action }),
@@ -586,6 +1068,11 @@ export const api = {
     const query = params ? `?${new URLSearchParams(params).toString()}` : "";
     return request<{ success: boolean; data: any }>(`/quotes${query}`);
   },
+  /** How many quotes each status tab holds under the list's other filters. */
+  getQuoteCounts: (params?: Record<string, string>) => {
+    const query = params ? `?${new URLSearchParams(params).toString()}` : "";
+    return request<{ success: boolean; data: QuoteCounts }>(`/quotes/counts${query}`);
+  },
   getQuote: (id: string) => request<{ success: boolean; data: any }>(`/quotes/${id}`),
   createQuote: (data: any) =>
     request<{ success: boolean; data: any }>("/quotes", {
@@ -600,8 +1087,12 @@ export const api = {
   deleteQuote: (id: string) => request(`/quotes/${id}`, { method: "DELETE" }),
   publishQuote: (id: string) =>
     request<{ success: boolean; data: any }>(`/quotes/${id}/publish`, { method: "POST" }),
-  acceptQuote: (id: string) =>
-    request<{ success: boolean; data: any }>(`/quotes/${id}/accept`, { method: "POST" }),
+  /** With the ids of the optional lines the customer takes. */
+  acceptQuote: (id: string, option_ids: string[] = []) =>
+    request<{ success: boolean; data: any }>(`/quotes/${id}/accept`, {
+      method: "POST",
+      body: JSON.stringify({ option_ids }),
+    }),
   rejectQuote: (id: string) =>
     request<{ success: boolean; data: any }>(`/quotes/${id}/reject`, { method: "POST" }),
   convertQuoteToInvoice: (id: string) =>
@@ -621,18 +1112,32 @@ export const api = {
     }),
   getQuoteInstalments: (id: string) =>
     request<{ success: boolean; data: any[] }>(`/quotes/${id}/instalments`),
-  duplicateQuote: (id: string) =>
-    request<{ success: boolean; data: any }>(`/quotes/${id}/duplicate`, { method: "POST" }),
-  getNextQuoteNumber: () =>
-    request<{ success: boolean; data: { number: string } }>("/quotes/next-number"),
+  /** A copy of the same kind, or with `kind` a pro forma invoice made from a quote. */
+  duplicateQuote: (id: string, kind?: "proforma") =>
+    request<{ success: boolean; data: any }>(`/quotes/${id}/duplicate`, {
+      method: "POST",
+      ...(kind && { body: JSON.stringify({ kind }) }),
+    }),
+  getNextQuoteNumber: (customerId: string, kind: QuoteKind) =>
+    request<{ success: boolean; data: { number: string } }>(
+      `/quotes/next-number?${new URLSearchParams({ kind, ...(customerId && { customer_id: customerId }) })}`,
+    ),
+  getQuoteEmailDraft: (id: string) =>
+    request<{ success: boolean; data: EmailDraft }>(`/quotes/${id}/email-draft`, {
+      method: "POST",
+    }),
   sendQuote: (
     id: string,
     data?: {
       to?: string;
+      cc?: string;
+      bcc?: string;
       subject?: string;
       message?: string;
+      body?: string;
       from?: string;
       reply_to?: string;
+      attach_pdf?: boolean;
     },
   ) =>
     request<{ success: boolean; data: any }>(`/quotes/${id}/send`, {
@@ -640,12 +1145,7 @@ export const api = {
       body: JSON.stringify(data || {}),
     }),
   previewQuote: async (id: string): Promise<string> => {
-    const headers: Record<string, string> = {};
-    if (authToken) headers.Authorization = `Bearer ${authToken}`;
-    const res = await fetch(`${API_BASE}/quotes/${id}/preview`, {
-      headers,
-      credentials: "include",
-    });
+    const res = await sessionFetch(`/quotes/${id}/preview`);
     if (!res.ok) throw new Error("Failed to load preview");
     return res.text();
   },
@@ -686,6 +1186,27 @@ export const api = {
   getResourceActivity: (type: string, id: string) =>
     request<{ success: boolean; data: any }>(`/activity/resource/${type}/${id}`),
 
+  // Custom fields
+  listCustomFields: () => request<{ success: boolean; data: CustomField[] }>("/custom-fields"),
+  createCustomField: (
+    data: CustomFieldInput & { place: FieldPlace; type: FieldType; label: string },
+  ) =>
+    request<{ success: boolean; data: CustomField }>("/custom-fields", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  updateCustomField: (id: string, data: CustomFieldInput) =>
+    request<{ success: boolean; data: CustomField }>(`/custom-fields/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
+  orderCustomFields: (place: FieldPlace, ids: string[]) =>
+    request<{ success: boolean; data: CustomField[] }>("/custom-fields/order", {
+      method: "PUT",
+      body: JSON.stringify({ place, ids }),
+    }),
+  deleteCustomField: (id: string) => request(`/custom-fields/${id}`, { method: "DELETE" }),
+
   // Reminder Rules
   listReminderRules: () => request<{ success: boolean; data: any }>("/reminder-rules"),
   createReminderRule: (data: any) =>
@@ -701,6 +1222,8 @@ export const api = {
   deleteReminderRule: (id: string) => request(`/reminder-rules/${id}`, { method: "DELETE" }),
   getInvoiceReminders: (invoiceId: string) =>
     request<{ success: boolean; data: any }>(`/invoices/${invoiceId}/reminders`),
+  getQuoteReminders: (quoteId: string) =>
+    request<{ success: boolean; data: any }>(`/quotes/${quoteId}/reminders`),
 
   // Reports
   getTaxSummary: (params?: Record<string, string>) => {
@@ -708,6 +1231,18 @@ export const api = {
     return request<{ success: boolean; data: any }>(`/reports/tax-summary${query}`);
   },
   getAgingReport: () => request<{ success: boolean; data: any }>("/reports/aging"),
+  getPaymentTimes: (params?: Record<string, string>) => {
+    const query = params ? `?${new URLSearchParams(params).toString()}` : "";
+    return request<{ success: boolean; data: any }>(`/reports/payment-times${query}`);
+  },
+  getQuoteResults: (params?: Record<string, string>) => {
+    const query = params ? `?${new URLSearchParams(params).toString()}` : "";
+    return request<{ success: boolean; data: any }>(`/reports/quote-results${query}`);
+  },
+  getWrittenOff: (params?: Record<string, string>) => {
+    const query = params ? `?${new URLSearchParams(params).toString()}` : "";
+    return request<{ success: boolean; data: any }>(`/reports/written-off${query}`);
+  },
   getRevenueByCustomer: (params?: Record<string, string>) => {
     const query = params ? `?${new URLSearchParams(params).toString()}` : "";
     return request<{ success: boolean; data: any }>(`/reports/revenue-by-customer${query}`);
@@ -737,6 +1272,12 @@ export const api = {
       data: { from: string; to: string; rate: number | null };
     }>(`/exchange-rate?${q}`);
   },
+  /** The rate a new document in `from` starts with. Null when nobody knows one. */
+  getSuggestedRate: (from: string) =>
+    request<{
+      success: boolean;
+      data: { from: string; to: string; rate: number | null };
+    }>(`/exchange-rate/suggested?from=${encodeURIComponent(from)}`),
   reportCsvUrl: (report: string, params?: Record<string, string>) => {
     const filtered = params
       ? Object.fromEntries(Object.entries(params).filter(([, v]) => v))
@@ -750,6 +1291,36 @@ export const api = {
       : undefined;
     const query = filtered ? `?${new URLSearchParams(filtered).toString()}` : "";
     return `${API_BASE}/reports/accounting-export/csv${query}`;
+  },
+  /** DATEV Buchungsstapel download. Fetched rather than opened, so a 400 can show its reason. */
+  downloadDatevExport: async (params: Record<string, string>) => {
+    const query = new URLSearchParams(
+      Object.fromEntries(Object.entries(params).filter(([, v]) => v)),
+    ).toString();
+    const res = await sessionFetch(`/reports/accounting-export/datev?${query}`);
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as {
+        error?: string;
+        code?: string;
+        data?: unknown;
+      } | null;
+      throw new ApiError(
+        body?.error || "Request failed",
+        res.status,
+        undefined,
+        body?.code,
+        body?.data,
+      );
+    }
+    const name =
+      /filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") ?? "")?.[1] ??
+      "EXTF_Buchungsstapel.csv";
+    const url = URL.createObjectURL(await res.blob());
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
   },
 
   // Export
@@ -795,72 +1366,100 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ tags }),
     }),
+  updateQuoteTags: (id: string, tags: string[]) =>
+    request<{ success: boolean; data: { tags: string[] } }>(`/quotes/${id}/tags`, {
+      method: "PUT",
+      body: JSON.stringify({ tags }),
+    }),
   updateCustomerTags: (id: string, tags: string[]) =>
     request<{ success: boolean; data: { tags: string[] } }>(`/customers/${id}/tags`, {
       method: "PUT",
       body: JSON.stringify({ tags }),
     }),
 
-  // CSV Import
-  previewCsvImport: async (
-    resource: "customers" | "products" | "expenses",
-    file: File,
-  ): Promise<{
-    success: boolean;
-    data: {
-      headers: string[];
-      sample_rows: string[][];
-      total_rows: number;
-      suggested_mapping: Record<string, string>;
-      available_fields: readonly string[];
-    };
-    error?: string;
-  }> => {
+  // Crater, InvoiceShelf and Invoice Ninja backup import: the zip goes with each step.
+  previewBackupImport: (file: File, companyId?: string) => {
     const formData = new FormData();
-    formData.append("csv", file);
-    return request(`/${resource}/import/preview`, { method: "POST", body: formData });
+    formData.append("backup", file);
+    if (companyId) formData.append("company_id", companyId);
+    return request<{ success: boolean; data: BackupImportPreview }>(
+      "/invoices/import/backup/preview",
+      { method: "POST", body: formData },
+    );
+  },
+  runBackupImport: (file: File, companyId?: string) => {
+    const formData = new FormData();
+    formData.append("backup", file);
+    if (companyId) formData.append("company_id", companyId);
+    return request<{ success: boolean; data: BackupImportPreview & { imported: boolean } }>(
+      "/invoices/import/backup",
+      { method: "POST", body: formData },
+    );
+  },
+
+  // CSV Import
+  /** Harvest's invoice report and its line items go together; every other import has one file. */
+  previewCsvImport: async (resource: CsvImportResource, files: File[]) => {
+    const formData = new FormData();
+    for (const file of files) formData.append("csv", file);
+    return request<{ success: boolean; data: CsvImportPreview; error?: string }>(
+      `${CSV_IMPORT_PATHS[resource]}/preview`,
+      { method: "POST", body: formData },
+    );
   },
   runCsvImport: (
-    resource: "customers" | "products" | "expenses",
-    payload: { csv: string; mapping: Record<string, string>; dry_run: boolean },
+    resource: CsvImportResource,
+    payload: {
+      csv: string;
+      mapping: Record<string, string>;
+      dry_run: boolean;
+      /** Time only: name in the file to the id of the account that gets the entries. */
+      people?: Record<string, string>;
+    },
   ) =>
-    request<{
-      success: boolean;
-      data: {
-        dry_run?: boolean;
-        would_create?: number;
-        created?: number;
-        failed?: number;
-        errors: { row: number; reason: string }[];
-        first_preview?: Record<string, unknown>[];
-      };
-    }>(`/${resource}/import`, {
+    request<{ success: boolean; data: CsvImportReport }>(CSV_IMPORT_PATHS[resource], {
       method: "POST",
       body: JSON.stringify(payload),
     }),
 
+  /**
+   * Downloads a PDF the server prints (GET .../pdf, such as `/invoices/<id>/pdf`) and saves it.
+   * Throws ApiError: code PDF_RENDERER_NOT_CONFIGURED (501) means print the preview instead.
+   */
+  downloadPdf: async (path: string): Promise<void> => {
+    const res = await sessionFetch(path);
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: string; code?: string } | null;
+      throw new ApiError(
+        body?.error || `Download failed: ${res.status}`,
+        res.status,
+        undefined,
+        body?.code,
+      );
+    }
+    const disposition = res.headers.get("Content-Disposition") ?? "";
+    const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
+    const name =
+      (encoded ? decodeURIComponent(encoded) : /filename="([^"]+)"/.exec(disposition)?.[1]) ??
+      "document.pdf";
+    const url = URL.createObjectURL(await res.blob());
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  },
+
   // Invoice preview & PDF
   previewInvoice: async (id: string): Promise<string> => {
-    const headers: Record<string, string> = {};
-    if (authToken) {
-      headers.Authorization = `Bearer ${authToken}`;
-    }
-    const res = await fetch(`${API_BASE}/invoices/${id}/preview`, {
-      headers,
-      credentials: "include",
-    });
+    const res = await sessionFetch(`/invoices/${id}/preview`);
     if (!res.ok) throw new Error("Failed to load preview");
     return res.text();
   },
 
   // Customer account statement (print-ready HTML + email)
   previewStatement: async (customerId: string, from: string, to: string): Promise<string> => {
-    const headers: Record<string, string> = {};
-    if (authToken) headers.Authorization = `Bearer ${authToken}`;
-    const res = await fetch(`${API_BASE}/customers/${customerId}/statement?from=${from}&to=${to}`, {
-      headers,
-      credentials: "include",
-    });
+    const res = await sessionFetch(`/customers/${customerId}/statement?from=${from}&to=${to}`);
     if (!res.ok) throw new Error("Failed to load statement");
     return res.text();
   },
@@ -873,25 +1472,46 @@ export const api = {
       { method: "POST", body: JSON.stringify(body) },
     ),
 
+  listSentStatements: (customerId: string) =>
+    request<{ success: boolean; data: SentStatement[] }>(`/customers/${customerId}/statements`),
+  getStatementSchedule: (choices: { frequency: string; day: string; filter: string }) =>
+    request<{ success: boolean; data: StatementScheduleStatus }>(
+      `/settings/statement-schedule?${new URLSearchParams(choices)}`,
+    ),
+
   // Client Portal
   getPortalInvoices: (token: string) =>
     request<{
       success: boolean;
       data: {
         customer: { name: string; email: string };
+        settings: { company_name: string; company_logo: string };
         invoices: Array<{
           id: string;
+          type: string;
           invoice_number: string;
           status: string;
           total: number;
+          open_amount: number;
+          early_payment: { amount: number; until: string } | null;
           currency: string;
           issue_date: string;
           due_date: string | null;
+          share_token: string | null;
+          message_count: number;
+          files: CustomerFile[];
         }>;
+        amount_locale: string;
+        quotes: PortalQuote[];
+        downloads: PortalDownload[];
+        stripe_enabled: boolean;
+        save_card_offered: boolean;
       };
     }>(`/public/portal/${token}`),
-  portalYearZipUrl: (token: string, year: number) =>
-    `${API_BASE}/public/portal/${token}/invoices.zip?year=${year}`,
+  portalFileUrl: (token: string, invoiceId: string, fileId: string) =>
+    `${API_BASE}/public/portal/${token}/invoices/${invoiceId}/attachments/${fileId}`,
+  portalZipUrl: (token: string, { year, quarter }: PortalDownload) =>
+    `${API_BASE}/public/portal/${token}/invoices.zip?year=${year}${quarter ? `&quarter=${quarter}` : ""}`,
   getPortalInvoiceComments: (token: string, invoiceId: string) =>
     request<{
       success: boolean;
@@ -972,6 +1592,11 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(data),
     }),
+  /** Gives the webhook a new signing secret and returns it, this once. */
+  renewOutgoingWebhookSecret: (id: string) =>
+    request<{ success: boolean; data: { secret: string } }>(`/outgoing-webhooks/${id}/secret`, {
+      method: "POST",
+    }),
   deleteOutgoingWebhook: (id: string) => request(`/outgoing-webhooks/${id}`, { method: "DELETE" }),
   listWebhookDeliveries: (id: string, limit = 50) =>
     request<{
@@ -986,8 +1611,21 @@ export const api = {
         error_message: string | null;
         attempt_count: number;
         created_at: string;
+        status: "pending" | "delivered" | "failed";
+        next_attempt_at: string | null;
       }>;
     }>(`/outgoing-webhooks/${id}/deliveries?limit=${limit}`),
+  /** Sends one webhook.test event to the webhook and returns the logged delivery. */
+  testOutgoingWebhook: (id: string) =>
+    request<{
+      success: boolean;
+      data: {
+        id: string;
+        event_type: string;
+        status_code: number | null;
+        error_message: string | null;
+      };
+    }>(`/outgoing-webhooks/${id}/test`, { method: "POST" }),
   retryWebhookDelivery: (id: string) =>
     request<{ success: boolean; data: any }>(`/outgoing-webhooks/deliveries/${id}/retry`, {
       method: "POST",
@@ -995,9 +1633,10 @@ export const api = {
 
   // API tokens (public REST API / integrations)
   listApiTokenScopes: () =>
-    request<{ success: boolean; data: { resources: string[]; actions: string[] } }>(
-      "/api-tokens/scopes",
-    ),
+    request<{
+      success: boolean;
+      data: { resources: string[]; actions: string[]; plugins?: string[] };
+    }>("/api-tokens/scopes"),
   listApiTokens: () =>
     request<{
       success: boolean;
@@ -1024,7 +1663,7 @@ export const api = {
       data: Array<{
         id: string;
         name: string;
-        platform: "ios" | "android";
+        platform: "ios" | "android" | "macos" | "browser";
         model: string | null;
         os_version: string | null;
         app_version: string | null;
@@ -1037,6 +1676,29 @@ export const api = {
   revokeDeviceSession: (id: string) =>
     request(`/auth/device-sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
+  // Two-factor authentication of the signed-in user
+  getTwoFactor: () => request<{ success: boolean; data: TwoFactorStatus }>("/auth/two-factor"),
+  setupTwoFactor: (password: string) =>
+    request<{ success: boolean; data: TwoFactorSetup }>("/auth/two-factor/setup", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
+  enableTwoFactor: (code: string) =>
+    request<{ success: boolean; data: { recovery_codes: string[]; session_token: string } }>(
+      "/auth/two-factor/enable",
+      { method: "POST", body: JSON.stringify({ code }) },
+    ),
+  renewRecoveryCodes: (password: string, code: string) =>
+    request<{ success: boolean; data: { recovery_codes: string[] } }>(
+      "/auth/two-factor/recovery-codes",
+      { method: "POST", body: JSON.stringify({ password, code }) },
+    ),
+  disableTwoFactor: (password: string, code: string) =>
+    request("/auth/two-factor/disable", {
+      method: "POST",
+      body: JSON.stringify({ password, code }),
+    }),
+
   // Feedback
   submitFeedback: (data: { message: string; page_url?: string }) =>
     request<{ success: boolean; data: any }>("/feedback", {
@@ -1044,3 +1706,125 @@ export const api = {
       body: JSON.stringify(data),
     }),
 };
+
+// ---- Backup import (Crater, InvoiceShelf, Invoice Ninja) --------------------
+
+export interface BackupImportCounts {
+  customers: number;
+  products: number;
+  invoices: number;
+  payments: number;
+  quotes: number;
+  recurring: number;
+  expenses: number;
+  recurring_expenses: number;
+}
+
+export interface BackupImportCompany {
+  id: string;
+  name: string;
+  currency: string | null;
+  counts: { customers: number; invoices: number; quotes: number; expenses: number };
+}
+
+export interface BackupImportDifference {
+  kind: "invoice" | "quote" | "recurring" | "expense" | "recurring_expense";
+  number: string;
+  currency: string;
+  field: "total" | "open" | "amount" | "missing";
+  source: number | null;
+  inkvoice: number | null;
+  reason:
+    | "compound_tax"
+    | "payments_mismatch"
+    | "number_taken"
+    | "in_trash"
+    | "unsupported_frequency"
+    | "no_customer"
+    | null;
+}
+
+/** A limit in the way of an import. `upgrade` marks one an overlay's plans lift. */
+export interface BackupImportRefusal {
+  error: string;
+  code: string;
+  upgrade?: boolean;
+  [detail: string]: unknown;
+}
+
+export interface CsvImportPreview {
+  headers: string[];
+  sample_rows: string[][];
+  total_rows: number;
+  suggested_mapping: Record<string, string>;
+  available_fields: readonly string[];
+  /** Custom fields a column can go into: the name for the mapping, and the label. */
+  custom_fields?: { name: string; label: string }[];
+  /** Two files joined to one, which the import goes on with. */
+  csv?: string;
+  lines_without_invoice?: number;
+}
+
+/** What a CSV import did, or would do in a dry run. Not every import fills every field. */
+export interface CsvImportReport {
+  dry_run?: boolean;
+  would_create?: number;
+  would_update?: number;
+  created?: number;
+  updated?: number;
+  new_customers?: number;
+  customers_created?: number;
+  skipped_existing?: number;
+  failed?: number;
+  errors: { row: number; reason: string }[];
+  first_preview?: Record<string, unknown>[];
+  /** Invoice numbers. */
+  written_off?: string[];
+  paid_amount_unknown?: string[];
+  /** What the file says as a status and the import can't read. */
+  unknown_statuses?: string[];
+  /** The first date that can be read both ways when nothing in the file says which, and the day it was read as. */
+  date_read?: { text: string; day: string } | null;
+  /** Time entries. */
+  hours?: number;
+  new_projects?: number;
+  skipped_empty?: number;
+  other_currency?: string[];
+  people?: { name: string; entries: number; user_id: string | null }[];
+}
+
+const CSV_IMPORT_PATHS: Record<CsvImportResource, string> = {
+  customers: "/customers/import",
+  products: "/products/import",
+  expenses: "/expenses/import",
+  invoices: "/invoices/import",
+  time: "/plugins/time-tracker/import",
+};
+
+export interface BackupImportPreview {
+  source: {
+    app: "crater" | "invoiceshelf" | "invoiceninja";
+    version: string | null;
+    /** The database in the backup; "json" when it holds a JSON file instead. */
+    dialect: "mysql" | "postgres" | "sqlite" | "json";
+    payment_shape: "invoice_column" | "allocations";
+  };
+  companies: BackupImportCompany[];
+  needs_company: boolean;
+  company: BackupImportCompany | null;
+  counts: { source: BackupImportCounts; inkvoice: BackupImportCounts } | null;
+  totals: {
+    currency: string;
+    source_revenue: number;
+    inkvoice_revenue: number;
+    source_open: number;
+    inkvoice_open: number;
+  }[];
+  differences: BackupImportDifference[];
+  will_create: BackupImportCounts & { taxes: number; custom_fields: number };
+  existing: { invoices: number; quotes: number; recurring: number; expenses: number };
+  rounding_adjusted: number;
+  warnings: { code: string; count: number; detail?: string }[];
+  refusal: BackupImportRefusal | null;
+  can_import: boolean;
+}

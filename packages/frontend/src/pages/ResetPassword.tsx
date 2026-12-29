@@ -1,9 +1,9 @@
 import { type FormEvent, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { AuthCard } from "@/components/shared/AuthCard";
+import { FormField } from "@/components/shared/FormField";
+import { PasswordInput } from "@/components/shared/PasswordInput";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { useTranslation } from "@/i18n";
 
 export default function ResetPassword() {
@@ -11,25 +11,29 @@ export default function ResetPassword() {
   const [params] = useSearchParams();
   const navigate = useNavigate();
   const token = params.get("token") || "";
+  // An invitation uses the same link, to choose a first password.
+  const invite = params.get("invite") === "1";
 
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
-  const [error, setError] = useState("");
+  const [error, setError] = useState(token ? "" : t("auth.reset_token_missing"));
+  // A missing or used-up link cannot work: point to a new one.
+  const [linkDead, setLinkDead] = useState(!token);
   const [loading, setLoading] = useState(false);
 
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError("");
     if (!token) {
-      setError(t("auth.reset_token_missing") || "Reset link is missing or invalid.");
+      setError(t("auth.reset_token_missing"));
       return;
     }
     if (password.length < 12) {
-      setError(t("auth.password_too_short") || "Password must be at least 12 characters.");
+      setError(t("auth.password_too_short"));
       return;
     }
     if (password !== confirm) {
-      setError(t("auth.passwords_do_not_match") || "Passwords do not match.");
+      setError(t("auth.passwords_do_not_match"));
       return;
     }
     setLoading(true);
@@ -40,69 +44,71 @@ export default function ResetPassword() {
         body: JSON.stringify({ token, password }),
       });
       if (res.status === 200) {
-        navigate("/login?reset=success");
+        navigate(invite ? "/login?reset=welcome" : "/login?reset=success");
         return;
       }
       if (res.status === 410) {
-        setError(
-          t("auth.reset_token_expired") || "This reset link has expired or has already been used.",
-        );
+        setError(invite ? t("auth.invite_expired") : t("auth.reset_token_expired"));
+        setLinkDead(true);
       } else {
-        const data = (await res.json().catch(() => ({}))) as { error?: string };
-        setError(data.error || t("auth.reset_error") || "Reset failed. Please try again.");
+        setError(t(res.status === 429 ? "two_factor.error_too_many" : "auth.reset_error"));
       }
     } catch {
-      setError(t("auth.reset_error") || "Reset failed. Please try again.");
+      setError(t("auth.reset_error"));
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-background px-4">
-      <Card className="w-full max-w-md">
-        <CardHeader>
-          <CardTitle>{t("auth.reset_title") || "Choose a new password"}</CardTitle>
-          <CardDescription>
-            {t("auth.reset_description") || "Pick a strong password — at least 12 characters."}
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form onSubmit={onSubmit} className="grid gap-4">
-            <div className="grid gap-2">
-              <Label htmlFor="password">{t("auth.new_password") || "New password"}</Label>
-              <Input
-                id="password"
-                type="password"
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                autoComplete="new-password"
-                minLength={12}
-              />
-            </div>
-            <div className="grid gap-2">
-              <Label htmlFor="confirm">{t("auth.confirm_password") || "Confirm password"}</Label>
-              <Input
-                id="confirm"
-                type="password"
-                required
-                value={confirm}
-                onChange={(e) => setConfirm(e.target.value)}
-                autoComplete="new-password"
-                minLength={12}
-              />
-            </div>
-            {error ? <p className="text-sm text-destructive">{error}</p> : null}
-            <Button type="submit" disabled={loading || !token}>
-              {loading ? t("common.loading") : t("auth.reset_button") || "Reset password"}
-            </Button>
-            <Link to="/login" className="text-sm text-muted-foreground hover:underline text-center">
-              {t("auth.back_to_login") || "Back to login"}
-            </Link>
-          </form>
-        </CardContent>
-      </Card>
-    </div>
+    <AuthCard
+      title={invite ? t("auth.invite_title") : t("auth.reset_title")}
+      description={invite ? t("auth.invite_description") : t("auth.reset_description")}
+    >
+      <form onSubmit={onSubmit} className="space-y-4">
+        {error && (
+          <div className="animate-slide-down rounded-lg bg-destructive/10 p-3 text-sm text-destructive">
+            {error}
+            {linkDead && (
+              <Link to="/forgot-password" className="mt-1 block font-medium underline">
+                {t("auth.request_new_link")}
+              </Link>
+            )}
+          </div>
+        )}
+        <FormField label={t("auth.new_password")} hint={t("auth.password_hint")} required>
+          <PasswordInput
+            required
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            autoComplete="new-password"
+            minLength={12}
+            autoFocus
+          />
+        </FormField>
+        <FormField label={t("auth.confirm_password")} required>
+          <PasswordInput
+            required
+            value={confirm}
+            onChange={(e) => setConfirm(e.target.value)}
+            autoComplete="new-password"
+            minLength={12}
+          />
+        </FormField>
+        <Button type="submit" className="w-full" disabled={loading || !token}>
+          {loading
+            ? t("common.loading")
+            : invite
+              ? t("auth.invite_button")
+              : t("auth.reset_button")}
+        </Button>
+        <Link
+          to="/login"
+          className="block text-center text-sm text-muted-foreground hover:underline"
+        >
+          {t("auth.back_to_login")}
+        </Link>
+      </form>
+    </AuthCard>
   );
 }

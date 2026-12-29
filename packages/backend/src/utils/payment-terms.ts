@@ -1,3 +1,5 @@
+import { addDays } from "./cash-discount";
+
 /**
  * The payment-terms picker stores its presets as English text ("Due on
  * receipt", "Net 14"), so stored invoices, the API and the due-date
@@ -24,6 +26,24 @@ const PRESET_TEXT: Record<string, { onReceipt: string; net: (days: number) => st
     net: (days) => `Paiement à ${days} ${days === 1 ? "jour" : "jours"}`,
   },
 };
+
+/**
+ * Days until payment is due for preset terms, as the frontend's
+ * `paymentTermsToDays` reads them: 0 for "Due on receipt", N for "Net N", and
+ * null for custom terms.
+ */
+export function paymentTermsToDays(terms: string | null | undefined): number | null {
+  const trimmed = (terms ?? "").trim();
+  if (/^due on receipt$/i.test(trimmed)) return 0;
+  const net = trimmed.match(/^net\s+(\d+)$/i);
+  return net ? Number.parseInt(net[1], 10) : null;
+}
+
+/** The due date preset terms give a document issued on `issueDate`; null for custom terms. */
+export function dueDateFor(issueDate: string, terms: string | null | undefined): string | null {
+  const days = paymentTermsToDays(terms);
+  return days === null ? null : addDays(issueDate, days);
+}
 
 /**
  * Payment terms as a document in `locale` (a BCP 47 tag such as "de-DE")

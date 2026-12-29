@@ -12,6 +12,7 @@ import { installPluginNavGate } from "./install-nav-gate";
 import { PluginsSettingsTab } from "./PluginsSettingsTab";
 
 // Official plugins, each registering its surface on import.
+import "./camt-import";
 import "./time-tracker";
 
 installPluginNavGate();
@@ -21,4 +22,5 @@ registerSettingsTab({
   label: "plugins.tab",
   content: <PluginsSettingsTab />,
   hideSave: true,
+  forAdmins: true,
 });

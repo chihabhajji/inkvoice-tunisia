@@ -7,15 +7,18 @@
 // and no settings; a vote that cannot be sent (egress off) is not offered.
 
 import { ArrowLeft, BookOpen, ExternalLink, ThumbsUp } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Link } from "react-router-dom";
 import { toast } from "sonner";
+import { usePageTrail } from "@/components/layout/page-trail";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
+import { usePlural } from "@/hooks/use-plural";
 import { useTranslation } from "@/i18n";
+import { formatApiError } from "@/lib/format-api-error";
 import {
   blockedChipKey,
   CATEGORIES,
@@ -26,11 +29,24 @@ import {
 } from "./catalog";
 import { catalogIcon } from "./icon-map";
 import { getPlugins } from "./registry";
+import { useLocalizedEntries } from "./use-localized-entries";
 import { usePluginsStore } from "./use-plugins.store";
+
+/** A catalog link, only when it is https: the catalog is fetched from a URL an
+ *  admin can point anywhere, so its links are not trusted to be web pages. */
+function httpsOnly(url: string | undefined | null): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).protocol === "https:" ? url : null;
+  } catch {
+    return null;
+  }
+}
 
 export function PluginDetailView({ pluginId }: { pluginId: string }) {
   const { t } = useTranslation();
-  const entries = usePluginsStore((s) => s.entries);
+  const plural = usePlural();
+  const entries = useLocalizedEntries();
   const provenance = usePluginsStore((s) => s.provenance);
   const loaded = usePluginsStore((s) => s.loaded);
   const ensureFetched = usePluginsStore((s) => s.ensureFetched);
@@ -38,10 +54,22 @@ export function PluginDetailView({ pluginId }: { pluginId: string }) {
   const vote = usePluginsStore((s) => s.vote);
   const [voting, setVoting] = useState(false);
   const [saving, setSaving] = useState(false);
+  const switchLabelId = useId();
 
   useEffect(() => {
     ensureFetched();
   }, [ensureFetched]);
+
+  const name = entries.find((p) => p.id === pluginId)?.name;
+  usePageTrail(
+    name
+      ? [
+          { label: t("nav.settings"), href: "/settings" },
+          { label: t("nav.plugins"), href: "/settings/plugins" },
+          { label: name },
+        ]
+      : null,
+  );
 
   if (!loaded) return null;
 
@@ -74,7 +102,7 @@ export function PluginDetailView({ pluginId }: { pluginId: string }) {
       await setEnabled(entry.id, next);
       toast.success(t(next ? "plugins.enabled_toast" : "plugins.disabled_toast"));
     } catch (e) {
-      toast.error((e as Error).message);
+      toast.error(formatApiError(e, t));
     } finally {
       setSaving(false);
     }
@@ -89,7 +117,7 @@ export function PluginDetailView({ pluginId }: { pluginId: string }) {
       else if (outcome.status === "already_voted") toast.info(message);
       else toast.error(message);
     } catch (e) {
-      toast.error((e as Error).message);
+      toast.error(formatApiError(e, t));
     } finally {
       setVoting(false);
     }
@@ -149,13 +177,13 @@ export function PluginDetailView({ pluginId }: { pluginId: string }) {
 
         {entry.status !== "planned" && entry.blockedReason === null && (
           <div className="flex items-center justify-between border rounded-lg p-3">
-            <span className="text-sm">
-              {t(entry.enabled ? "plugins.disable" : "plugins.enable")}
+            <span id={switchLabelId} className="text-sm">
+              {t("plugins.switch_label")}
             </span>
             <Switch
               checked={entry.enabled}
               disabled={!loaded || saving}
-              aria-label={`${t(entry.enabled ? "plugins.disable" : "plugins.enable")}: ${entry.name}`}
+              aria-labelledby={switchLabelId}
               onCheckedChange={(next) => void toggle(next)}
             />
           </div>
@@ -163,7 +191,7 @@ export function PluginDetailView({ pluginId }: { pluginId: string }) {
 
         {canVote(entry, egressEnabled) && (
           <div className="flex items-center justify-between border rounded-lg p-3">
-            <span className="text-sm">{t("plugins.votes_count", { count: entry.votes })}</span>
+            <span className="text-sm">{plural("plugins.votes_count", entry.votes)}</span>
             <Button size="sm" disabled={voting} onClick={() => void sendVote()}>
               <ThumbsUp className="h-4 w-4" />
               {t("plugins.vote_button")}
@@ -173,11 +201,11 @@ export function PluginDetailView({ pluginId }: { pluginId: string }) {
 
         <p className="text-sm whitespace-pre-line">{entry.description}</p>
 
-        {(entry.docs || entry.source) && (
+        {(httpsOnly(entry.docs) || httpsOnly(entry.source)) && (
           <div className="flex items-center gap-4 text-sm">
-            {entry.docs && (
+            {httpsOnly(entry.docs) && (
               <a
-                href={entry.docs}
+                href={httpsOnly(entry.docs) ?? undefined}
                 target="_blank"
                 rel="noreferrer"
                 className="inline-flex items-center gap-1 hover:underline"
@@ -186,9 +214,9 @@ export function PluginDetailView({ pluginId }: { pluginId: string }) {
                 {t("plugins.docs_link")}
               </a>
             )}
-            {entry.source && (
+            {httpsOnly(entry.source) && (
               <a
-                href={entry.source}
+                href={httpsOnly(entry.source) ?? undefined}
                 target="_blank"
                 rel="noreferrer"
                 className="inline-flex items-center gap-1 hover:underline"

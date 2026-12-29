@@ -5,8 +5,15 @@
 // route layer.
 
 import { getDb } from "../../database/connection";
+import { newDocumentCurrency } from "../../services/exchange-rate.service";
 import { createInvoice } from "../../services/invoice.service";
+import { onCurrentInvoice } from "../../services/merged-drafts";
+import { getAllSettings } from "../../services/settings.service";
+import { getDefaultTaxDefinition } from "../../services/tax.service";
 import type { InvoiceWithItems } from "../../types/invoice";
+import { formatDateStr } from "../../utils/date";
+import { HttpError } from "../../utils/http-error";
+import { dueDateFor } from "../../utils/payment-terms";
 
 export interface Actor {
   userId: string;
@@ -43,6 +50,10 @@ export interface TtProject {
   is_archived: number;
   created_at: string;
   updated_at: string;
+  /** The customer's rate, which its time has when it has no rate of its own. */
+  customer_rate: number | null;
+  /** What its rate is in: an invoice from its time has the customer's currency. */
+  currency: string;
 }
 
 export interface TtTimeEntry {
@@ -52,6 +63,8 @@ export interface TtTimeEntry {
   started_at: string;
   ended_at: string | null;
   duration_seconds: number | null;
+  /** YYYY-MM-DD for an entry that has a day and no start time, else null. */
+  entry_day: string | null;
   rate: number | null;
   billable: number;
   is_billed: number;
@@ -63,14 +76,30 @@ export interface TtTimeEntry {
 
 const nowIso = () => new Date().toISOString();
 
+const CUSTOMER_RATE = "LEFT JOIN tt_customer_rates r ON r.customer_id = p.customer_id";
+const PROJECTS = `tt_projects p ${CUSTOMER_RATE}`;
+const ENTRIES = `tt_time_entries e JOIN tt_projects p ON p.id = e.project_id ${CUSTOMER_RATE}`;
+
+/** What an hour of an entry costs: its own rate, its project's, its customer's, or nothing. */
+const RATE = "COALESCE(e.rate, p.default_rate, r.rate, 0)";
+
 // --- Projects ---------------------------------------------------------------
+
+/** With the currency that an invoice for the customer starts in. */
+function withCurrency<T extends { customer_id: string | null }>(row: T) {
+  return { ...row, currency: newDocumentCurrency(row.customer_id) };
+}
 
 export function listProjects(includeArchived = false): TtProject[] {
   const db = getDb();
-  const where = includeArchived ? "" : "WHERE is_archived = 0";
-  return db
-    .query(`SELECT * FROM tt_projects ${where} ORDER BY name COLLATE NOCASE`)
-    .all() as TtProject[];
+  const where = includeArchived ? "" : "WHERE p.is_archived = 0";
+  const rows = db
+    .query(
+      `SELECT p.*, r.rate as customer_rate FROM ${PROJECTS} ${where}
+        ORDER BY p.name COLLATE NOCASE`,
+    )
+    .all() as Omit<TtProject, "currency">[];
+  return rows.map(withCurrency);
 }
 
 export interface ProjectInput {
@@ -103,7 +132,10 @@ export function createProject(input: ProjectInput): TtProject {
 
 export function getProject(id: string): TtProject | null {
   const db = getDb();
-  return (db.query("SELECT * FROM tt_projects WHERE id = ?").get(id) as TtProject) ?? null;
+  const row = db
+    .query(`SELECT p.*, r.rate as customer_rate FROM ${PROJECTS} WHERE p.id = ?`)
+    .get(id) as Omit<TtProject, "currency"> | null;
+  return row && withCurrency(row);
 }
 
 export function updateProject(id: string, input: ProjectInput): TtProject | null {
@@ -134,17 +166,104 @@ export function deleteProject(id: string): boolean {
   return res.changes > 0;
 }
 
+// --- Customer rates ---------------------------------------------------------
+
+export interface TtCustomerRate {
+  customer_id: string;
+  /** What an hour costs on their projects without a rate; null for no rate. */
+  rate: number | null;
+  currency: string;
+}
+
+export function getCustomerRate(customerId: string): TtCustomerRate | null {
+  const row = getDb()
+    .query(
+      `SELECT c.id as customer_id, r.rate
+         FROM customers c LEFT JOIN tt_customer_rates r ON r.customer_id = c.id
+        WHERE c.id = ?`,
+    )
+    .get(customerId) as Omit<TtCustomerRate, "currency"> | null;
+  return row && withCurrency(row);
+}
+
+export function setCustomerRate(customerId: string, rate: number | null): TtCustomerRate | null {
+  if (!getCustomerRate(customerId)) return null;
+  const db = getDb();
+  if (rate === null) {
+    db.run("DELETE FROM tt_customer_rates WHERE customer_id = ?", [customerId]);
+  } else {
+    db.run(
+      `INSERT INTO tt_customer_rates (customer_id, rate) VALUES (?, ?)
+       ON CONFLICT (customer_id) DO UPDATE SET rate = excluded.rate, updated_at = datetime('now')`,
+      [customerId, rate],
+    );
+  }
+  return getCustomerRate(customerId);
+}
+
 // --- Entries ----------------------------------------------------------------
 
-export interface EntryFilters {
-  project_id?: string;
-  billed?: boolean;
+interface Period {
+  /** The first and the last moment, or days (YYYY-MM-DD). */
   from?: string;
   to?: string;
+  /** The caller's IANA time zone, for the days in it. An invoice has them in UTC without one. */
+  time_zone?: string;
+}
+
+export interface EntryFilters extends Period {
+  project_id?: string;
+  billed?: boolean;
   user_id?: string;
 }
 
-export type TtTimeEntryWithProject = TtTimeEntry & { project_name: string };
+/** Writes days as YYYY-MM-DD in a time zone; in UTC when it is missing or unknown. */
+function dayFormat(timeZone = "UTC"): Intl.DateTimeFormat {
+  try {
+    return new Intl.DateTimeFormat("sv-SE", { timeZone });
+  } catch {
+    return new Intl.DateTimeFormat("sv-SE", { timeZone: "UTC" });
+  }
+}
+
+/**
+ * Adds the entries of a period to a query. An entry that has only a day counts
+ * by that day, in whatever time zone the caller is. Without a time zone the day
+ * of a moment isn't known, and its stored start decides as for any other.
+ */
+function addPeriod(conditions: string[], params: (string | number)[], period: Period): void {
+  const dayOf = (moment: string) => {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(moment)) return moment;
+    const time = Date.parse(moment);
+    return period.time_zone && !Number.isNaN(time)
+      ? dayFormat(period.time_zone).format(time)
+      : undefined;
+  };
+  for (const [moment, sign] of [
+    [period.from, ">="],
+    [period.to, "<="],
+  ]) {
+    if (!moment) continue;
+    const day = dayOf(moment);
+    if (day) {
+      conditions.push(
+        `CASE WHEN e.entry_day IS NULL THEN e.started_at ${sign} ? ELSE e.entry_day ${sign} ? END`,
+      );
+      params.push(moment, day);
+    } else {
+      conditions.push(`e.started_at ${sign} ?`);
+      params.push(moment);
+    }
+  }
+}
+
+export type TtTimeEntryWithProject = TtTimeEntry & {
+  project_name: string;
+  /** What an hour of it costs: its own rate, its project's or its customer's. */
+  effective_rate: number;
+};
+
+const ENTRY_COLUMNS = `e.*, p.name as project_name, ${RATE} as effective_rate`;
 
 export function listEntries(actor: Actor, filters: EntryFilters = {}): TtTimeEntryWithProject[] {
   const db = getDb();
@@ -166,23 +285,25 @@ export function listEntries(actor: Actor, filters: EntryFilters = {}): TtTimeEnt
     conditions.push("e.is_billed = ?");
     params.push(filters.billed ? 1 : 0);
   }
-  if (filters.from) {
-    conditions.push("e.started_at >= ?");
-    params.push(filters.from);
-  }
-  if (filters.to) {
-    conditions.push("e.started_at <= ?");
-    params.push(filters.to);
-  }
+  addPeriod(conditions, params, filters);
   const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
-  return db
-    .query(
-      `SELECT e.*, p.name as project_name
-         FROM tt_time_entries e JOIN tt_projects p ON e.project_id = p.id
-         ${where}
-         ORDER BY e.started_at DESC`,
-    )
+  const entries = db
+    .query(`SELECT ${ENTRY_COLUMNS} FROM ${ENTRIES} ${where} ORDER BY e.started_at DESC`)
     .all(...params) as TtTimeEntryWithProject[];
+  // Far from UTC the noon stored for an entry with only a day can be on another
+  // day, so its own day decides, after the timed ones of the same day.
+  if (filters.time_zone && entries.some((e) => e.entry_day)) {
+    const days = dayFormat(filters.time_zone);
+    const key = (e: TtTimeEntry) => {
+      const time = Date.parse(e.started_at);
+      return e.entry_day ?? `${Number.isNaN(time) ? "" : days.format(time)}T`;
+    };
+    const keys = new Map(entries.map((e) => [e, key(e)]));
+    entries.sort((a, b) =>
+      keys.get(a)! < keys.get(b)! ? 1 : keys.get(a) === keys.get(b) ? 0 : -1,
+    );
+  }
+  return onCurrentInvoice(entries, "invoice_id");
 }
 
 export function getEntry(id: string): TtTimeEntry | null {
@@ -193,11 +314,19 @@ export function getEntry(id: string): TtTimeEntry | null {
 export interface ManualEntryInput {
   project_id: string;
   description?: string | null;
-  started_at: string;
+  /** Needed unless `entry_day` is given. */
+  started_at?: string;
   ended_at?: string | null;
   duration_seconds?: number | null;
+  /** The day (YYYY-MM-DD) of an entry without a start time. Needs a length. */
+  entry_day?: string | null;
   rate?: number | null;
   billable?: boolean;
+}
+
+/** The start stored for an entry that has only a day: noon UTC. */
+export function startOfDayEntry(day: string): string {
+  return `${day}T12:00:00.000Z`;
 }
 
 /** Normalize ended_at/duration: derive whichever is missing from the other. */
@@ -225,23 +354,30 @@ export function createEntry(userId: string, input: ManualEntryInput): TtTimeEntr
   const project = getProject(input.project_id);
   if (!project) throw new Error("Project not found");
   const id = crypto.randomUUID().replace(/-/g, "");
+  const day = input.entry_day ?? null;
+  // Without an end it would count as a running timer.
+  if (day && input.duration_seconds == null) throw new Error("An entry for a day needs a duration");
+  const startedAt = day ? startOfDayEntry(day) : input.started_at;
+  if (!startedAt) throw new Error("An entry needs a start or a day");
   const { ended_at, duration_seconds } = normalizeDuration(
-    input.started_at,
-    input.ended_at,
+    startedAt,
+    day ? null : input.ended_at,
     input.duration_seconds,
   );
   const billable = input.billable !== undefined ? (input.billable ? 1 : 0) : project.billable;
   db.run(
     `INSERT INTO tt_time_entries
-       (id, project_id, description, started_at, ended_at, duration_seconds, rate, billable, user_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (id, project_id, description, started_at, ended_at, duration_seconds, entry_day, rate,
+        billable, user_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       input.project_id,
       input.description ?? null,
-      input.started_at,
+      startedAt,
       ended_at,
       duration_seconds,
+      day,
       input.rate ?? null,
       billable,
       userId,
@@ -256,9 +392,12 @@ export interface EntryUpdateInput {
   started_at?: string;
   ended_at?: string | null;
   duration_seconds?: number | null;
+  entry_day?: string | null;
   rate?: number | null;
   billable?: boolean;
 }
+
+const BILLED = "This time is on an invoice and can't be changed";
 
 export function updateEntry(actor: Actor, id: string, input: EntryUpdateInput): TtTimeEntry | null {
   const existing = getEntry(id);
@@ -267,28 +406,77 @@ export function updateEntry(actor: Actor, id: string, input: EntryUpdateInput): 
   const blocked = editGuard?.({ entry: existing, actor });
   if (blocked) throw new Error(blocked);
   const db = getDb();
-  const startedAt = input.started_at ?? existing.started_at;
-  const { ended_at, duration_seconds } =
-    input.ended_at !== undefined || input.duration_seconds !== undefined || input.started_at
-      ? normalizeDuration(
-          startedAt,
-          input.ended_at !== undefined ? input.ended_at : existing.ended_at,
-          input.duration_seconds !== undefined ? input.duration_seconds : existing.duration_seconds,
-        )
-      : { ended_at: existing.ended_at, duration_seconds: existing.duration_seconds };
+  // The app writes the start it got in its own way, without an offset and with
+  // milliseconds. The same moment is no change.
+  const moved =
+    input.started_at !== undefined &&
+    input.started_at !== existing.started_at &&
+    Date.parse(input.started_at) !== Date.parse(existing.started_at);
+  const startedAt = input.entry_day
+    ? startOfDayEntry(input.entry_day)
+    : moved
+      ? input.started_at!
+      : existing.started_at;
+  // A start of its own, or null, ends "only a day". A client that doesn't know
+  // the column sends the stored start back, and the entry stays on its day.
+  let entryDay = existing.entry_day;
+  if (input.entry_day !== undefined) entryDay = input.entry_day;
+  else if (startedAt !== existing.started_at) entryDay = null;
+  let { ended_at, duration_seconds } = existing;
+  if (input.ended_at !== undefined) {
+    // An end that is given wins; the length follows it unless one is given too.
+    ({ ended_at, duration_seconds } = normalizeDuration(
+      startedAt,
+      input.ended_at,
+      input.duration_seconds,
+    ));
+  } else if (input.duration_seconds === null) {
+    ({ ended_at, duration_seconds } = normalizeDuration(startedAt, existing.ended_at, null));
+  } else if (
+    input.duration_seconds !== undefined &&
+    input.duration_seconds !== existing.duration_seconds
+  ) {
+    // A new length moves the end.
+    ({ ended_at, duration_seconds } = normalizeDuration(startedAt, null, input.duration_seconds));
+  } else if (startedAt !== existing.started_at && existing.duration_seconds != null) {
+    // A moved start keeps the length and takes the end along.
+    ({ ended_at, duration_seconds } = normalizeDuration(
+      startedAt,
+      null,
+      existing.duration_seconds,
+    ));
+  }
+  if (entryDay && duration_seconds == null) throw new Error("An entry for a day needs a duration");
+  const next = {
+    project_id: input.project_id ?? existing.project_id,
+    started_at: startedAt,
+    duration_seconds,
+    entry_day: entryDay,
+    rate: input.rate !== undefined ? input.rate : existing.rate,
+    billable: input.billable !== undefined ? (input.billable ? 1 : 0) : existing.billable,
+  };
+  // The invoice says what was worked. Only the text can still change.
+  if (
+    existing.is_billed &&
+    Object.entries(next).some(([k, v]) => v !== existing[k as keyof typeof next])
+  ) {
+    throw new Error(BILLED);
+  }
   db.run(
     `UPDATE tt_time_entries
        SET project_id = ?, description = ?, started_at = ?, ended_at = ?,
-           duration_seconds = ?, rate = ?, billable = ?, updated_at = datetime('now')
+           duration_seconds = ?, entry_day = ?, rate = ?, billable = ?,
+           updated_at = datetime('now')
      WHERE id = ?`,
     [
-      input.project_id ?? existing.project_id,
+      next.project_id,
       input.description !== undefined ? input.description : existing.description,
-      startedAt,
+      next.started_at,
       ended_at,
-      duration_seconds,
-      input.rate !== undefined ? input.rate : existing.rate,
-      input.billable !== undefined ? (input.billable ? 1 : 0) : existing.billable,
+      next.duration_seconds,
+      next.entry_day,
+      next.rate,
+      next.billable,
       id,
     ],
   );
@@ -301,6 +489,7 @@ export function deleteEntry(actor: Actor, id: string): boolean {
   if (!actor.isAdmin && existing.user_id !== actor.userId) return false;
   const blocked = editGuard?.({ entry: existing, actor });
   if (blocked) throw new Error(blocked);
+  if (existing.is_billed) throw new Error(BILLED);
   const db = getDb();
   const res = db.run("DELETE FROM tt_time_entries WHERE id = ?", [id]);
   return res.changes > 0;
@@ -313,8 +502,7 @@ export function getActiveTimer(userId: string): TtTimeEntryWithProject | null {
   return (
     (db
       .query(
-        `SELECT e.*, p.name as project_name
-           FROM tt_time_entries e JOIN tt_projects p ON e.project_id = p.id
+        `SELECT ${ENTRY_COLUMNS} FROM ${ENTRIES}
            WHERE e.user_id = ? AND e.ended_at IS NULL
            ORDER BY e.started_at DESC LIMIT 1`,
       )
@@ -380,6 +568,8 @@ export interface SummaryRow {
   billable_seconds: number;
   unbilled_seconds: number;
   unbilled_amount: number;
+  /** What the amount is in. */
+  currency: string;
 }
 
 export function getSummary(actor: Actor, filters: EntryFilters = {}): SummaryRow[] {
@@ -394,40 +584,34 @@ export function getSummary(actor: Actor, filters: EntryFilters = {}): SummaryRow
     conditions.push("e.project_id = ?");
     params.push(filters.project_id);
   }
-  if (filters.from) {
-    conditions.push("e.started_at >= ?");
-    params.push(filters.from);
-  }
-  if (filters.to) {
-    conditions.push("e.started_at <= ?");
-    params.push(filters.to);
-  }
+  addPeriod(conditions, params, filters);
   const where = `WHERE ${conditions.join(" AND ")}`;
-  return db
+  const rows = db
     .query(
       `SELECT p.id as project_id, p.name as project_name, p.customer_id,
               SUM(e.duration_seconds) as total_seconds,
               SUM(CASE WHEN e.billable = 1 THEN e.duration_seconds ELSE 0 END) as billable_seconds,
               SUM(CASE WHEN e.billable = 1 AND e.is_billed = 0 THEN e.duration_seconds ELSE 0 END) as unbilled_seconds,
               SUM(CASE WHEN e.billable = 1 AND e.is_billed = 0
-                       THEN (e.duration_seconds / 3600.0) * COALESCE(e.rate, p.default_rate, 0)
+                       THEN (e.duration_seconds / 3600.0) * ${RATE}
                        ELSE 0 END) as unbilled_amount
-         FROM tt_time_entries e JOIN tt_projects p ON e.project_id = p.id
+         FROM ${ENTRIES}
          ${where}
          GROUP BY p.id
          ORDER BY p.name COLLATE NOCASE`,
     )
-    .all(...params) as SummaryRow[];
+    .all(...params) as Omit<SummaryRow, "currency">[];
+  return rows.map(withCurrency);
 }
 
 // --- Invoice from unbilled time ---------------------------------------------
 
-export interface InvoiceFromTimeInput {
+export interface InvoiceFromTimeInput extends Period {
   customer_id: string;
   project_id?: string;
-  from?: string;
-  to?: string;
   issue_date?: string;
+  /** One line per project and rate (the default), or one per entry with its day and text. */
+  lines?: "project" | "entry";
 }
 
 export interface InvoiceFromTimeResult {
@@ -435,13 +619,20 @@ export interface InvoiceFromTimeResult {
   entry_count: number;
 }
 
+/** The longest description an invoice line takes. */
+const MAX_LINE_DESCRIPTION = 500;
+
+const toHours = (seconds: number) => Math.round((seconds / 3600) * 100) / 100;
+
 /**
  * Aggregate a customer's unbilled, billable time into a draft invoice (one line
- * per project + rate), then mark those entries billed and link the invoice.
+ * per project + rate, or one per entry described "<start day>: <text>"), dated
+ * with the days worked, then mark those entries billed and link the invoice.
  * Reuses the OSS createInvoice() so totals/tax/numbering follow core rules.
  */
 export function createInvoiceFromUnbilled(
   input: InvoiceFromTimeInput,
+  actor: Actor,
 ): InvoiceFromTimeResult | null {
   const db = getDb();
   const conditions = [
@@ -451,77 +642,129 @@ export function createInvoiceFromUnbilled(
     "p.customer_id = ?",
   ];
   const params: (string | number)[] = [input.customer_id];
+  // The same rule as the entry list: a non-admin bills only the time they
+  // can see, which is their own.
+  if (!actor.isAdmin) {
+    conditions.push("e.user_id = ?");
+    params.push(actor.userId);
+  }
   if (input.project_id) {
     conditions.push("e.project_id = ?");
     params.push(input.project_id);
   }
-  if (input.from) {
-    conditions.push("e.started_at >= ?");
-    params.push(input.from);
-  }
-  if (input.to) {
-    conditions.push("e.started_at <= ?");
-    params.push(input.to);
-  }
+  addPeriod(conditions, params, input);
 
   const rows = db
     .query(
-      `SELECT e.id, e.project_id, e.duration_seconds,
-              COALESCE(e.rate, p.default_rate, 0) as eff_rate,
-              p.name as project_name
-         FROM tt_time_entries e JOIN tt_projects p ON e.project_id = p.id
+      `SELECT e.id, e.project_id, e.description, e.started_at, e.ended_at, e.duration_seconds,
+              e.entry_day, ${RATE} as eff_rate, p.name as project_name
+         FROM ${ENTRIES}
          WHERE ${conditions.join(" AND ")}`,
     )
     .all(...params) as {
     id: string;
     project_id: string;
+    description: string | null;
+    started_at: string;
+    ended_at: string | null;
     duration_seconds: number;
+    entry_day: string | null;
     eff_rate: number;
     project_name: string;
   }[];
 
   if (rows.length === 0) return null;
 
+  // API clients may have stored a start that is no time; it has no day then.
+  const startOf = (r: (typeof rows)[number]) => Date.parse(r.started_at) || 0;
+  const days = dayFormat(input.time_zone);
+  const dayOf = (time: number) => (time > 0 ? days.format(time) : null);
+  const startDay = (r: (typeof rows)[number]) => r.entry_day ?? dayOf(startOf(r));
+  // Time that ends at midnight ends on the day before.
+  const endDay = (r: (typeof rows)[number]) =>
+    r.entry_day ?? dayOf(r.ended_at ? Date.parse(r.ended_at) - 1 : 0);
+  const order = new Map(rows.map((r) => [r, startDay(r) ?? ""]));
+  rows.sort((a, b) => order.get(a)!.localeCompare(order.get(b)!) || startOf(a) - startOf(b));
+
+  // The draft starts from the same defaults as a new invoice in the form.
+  const settings = getAllSettings();
+  const customer = db
+    .query("SELECT language FROM customers WHERE id = ?")
+    .get(input.customer_id) as { language: string | null } | null;
+  const defaultTax = getDefaultTaxDefinition();
+
   // Group by project + effective rate so distinct rates bill as separate lines.
-  const groups = new Map<
-    string,
-    { project_name: string; rate: number; seconds: number; ids: string[] }
-  >();
+  const groups = new Map<string, { project_name: string; rate: number; seconds: number }>();
+  const entryLines: { description: string; quantity: number; unit_price: number }[] = [];
   for (const r of rows) {
     const key = `${r.project_id}|${r.eff_rate}`;
-    const g = groups.get(key) ?? {
-      project_name: r.project_name,
-      rate: r.eff_rate,
-      seconds: 0,
-      ids: [],
-    };
+    const g = groups.get(key) ?? { project_name: r.project_name, rate: r.eff_rate, seconds: 0 };
+    // An entry takes the hours it adds to its group, so the lines come to the
+    // same hours either way. One too short to add any gets no line of its own.
+    const before = toHours(g.seconds);
     g.seconds += r.duration_seconds;
-    g.ids.push(r.id);
     groups.set(key, g);
+    const quantity = Math.round((toHours(g.seconds) - before) * 100) / 100;
+    if (quantity === 0) continue;
+    const day = startDay(r);
+    const date =
+      day && formatDateStr(day, settings.date_format || undefined, customer?.language || undefined);
+    const text = r.description?.trim().replace(/\s+/g, " ") || r.project_name;
+    entryLines.push({
+      description: (date ? `${date}: ${text}` : text).slice(0, MAX_LINE_DESCRIPTION),
+      quantity,
+      unit_price: r.eff_rate,
+    });
   }
+  const lines =
+    input.lines === "entry" && entryLines.length > 0
+      ? entryLines
+      : [...groups.values()].map((g) => ({
+          description: g.project_name,
+          quantity: toHours(g.seconds),
+          unit_price: g.rate,
+        }));
+  const items = lines.map((line) => ({ ...line, unit: "hour", tax_id: defaultTax?.id ?? null }));
 
-  const items = [...groups.values()].map((g) => ({
-    description: g.project_name,
-    quantity: Math.round((g.seconds / 3600) * 100) / 100,
-    unit_price: g.rate,
-    unit: "hour",
-  }));
+  // The service date is the day worked, or the span of the days.
+  const startDays = rows.map(startDay).filter((d) => d !== null);
+  const endDays = rows.map(endDay).filter((d) => d !== null);
+  const firstDay = startDays.sort()[0];
+  const lastDay = [...startDays, ...endDays].sort().at(-1);
+  const service =
+    firstDay === lastDay
+      ? { service_date: firstDay }
+      : { service_period_start: firstDay, service_period_end: lastDay };
 
   const issueDate = input.issue_date ?? nowIso().slice(0, 10);
-  const invoice = createInvoice({
-    customer_id: input.customer_id,
-    issue_date: issueDate,
-    items,
-  });
-
+  const terms = settings.default_payment_terms || null;
   const entryIds = rows.map((r) => r.id);
   const placeholders = entryIds.map(() => "?").join(", ");
-  db.run(
-    `UPDATE tt_time_entries
-       SET is_billed = 1, invoice_id = ?, updated_at = datetime('now')
-     WHERE id IN (${placeholders})`,
-    [invoice.id, ...entryIds],
-  );
+  // The invoice and the billed flags land together or not at all, and the
+  // flags only flip for entries still unbilled: time billed by another
+  // request in between rolls this invoice back instead of billing it twice.
+  const invoice = db.transaction(() => {
+    const created = createInvoice({
+      customer_id: input.customer_id,
+      issue_date: issueDate,
+      due_date: dueDateFor(issueDate, terms),
+      ...service,
+      payment_terms: terms,
+      notes: settings.default_notes || null,
+      prices_include_tax: settings.prices_include_tax === "true",
+      items,
+    });
+    const claim = db.run(
+      `UPDATE tt_time_entries
+         SET is_billed = 1, invoice_id = ?, updated_at = datetime('now')
+       WHERE id IN (${placeholders}) AND is_billed = 0`,
+      [created.id, ...entryIds],
+    );
+    if (claim.changes !== entryIds.length) {
+      throw new HttpError(409, "Some of this time was billed in the meantime; try again");
+    }
+    return created;
+  })();
 
   return { invoice, entry_count: entryIds.length };
 }

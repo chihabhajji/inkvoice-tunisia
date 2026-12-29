@@ -1,7 +1,9 @@
 import { Layers, Loader2 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import { toast } from "sonner";
 import { api } from "@/api/client";
+import { useInvoiceNumberLabel } from "@/components/invoices/InvoiceNumber";
+import { CustomerCombobox } from "@/components/shared/CustomerCombobox";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -11,22 +13,18 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { usePlural } from "@/hooks/use-plural";
 import { useTranslation } from "@/i18n";
 import { formatApiError } from "@/lib/format-api-error";
-import { formatCurrency } from "@/lib/utils";
+import { formatCurrency, formatDate } from "@/lib/utils";
 
 interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** Customer of the invoice the action was launched from; preselected. */
   defaultCustomerId: string | null;
+  /** The draft the action was launched from; ticked once the list loads. */
+  currentInvoiceId?: string;
   /** Called with the id of the new consolidated draft. */
   onConsolidated: (invoiceId: string) => void;
 }
@@ -35,10 +33,13 @@ export function ConsolidateInvoiceDialog({
   open,
   onOpenChange,
   defaultCustomerId,
+  currentInvoiceId,
   onConsolidated,
 }: Props) {
   const { t } = useTranslation();
-  const [customers, setCustomers] = useState<any[]>([]);
+  const plural = usePlural();
+  const numberLabel = useInvoiceNumberLabel();
+  const customerFieldId = useId();
   const [customerId, setCustomerId] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<any[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -49,22 +50,28 @@ export function ConsolidateInvoiceDialog({
     if (!open) return;
     setCustomerId(defaultCustomerId);
     setSelected(new Set());
-    api
-      .listCustomers({ limit: "100" })
-      .then((r) => setCustomers((r.data as any).items || []))
-      .catch(() => setCustomers([]));
   }, [open, defaultCustomerId]);
 
-  const loadDrafts = useCallback((customer: string | null) => {
-    setDrafts([]);
-    if (!customer) return;
-    setLoading(true);
-    api
-      .listInvoices({ status: "draft", type: "invoice", customer_id: customer, limit: "100" })
-      .then((r) => setDrafts((r.data as any).items || []))
-      .catch(() => setDrafts([]))
-      .finally(() => setLoading(false));
-  }, []);
+  const loadDrafts = useCallback(
+    (customer: string | null) => {
+      setDrafts([]);
+      if (!customer) return;
+      setLoading(true);
+      api
+        .listInvoices({ status: "draft", type: "invoice", customer_id: customer, limit: "100" })
+        .then((r) => {
+          const items: any[] = (r.data as any).items || [];
+          setDrafts(items);
+          // Start with the draft the action was launched from.
+          if (currentInvoiceId && items.some((d) => d.id === currentInvoiceId)) {
+            setSelected((prev) => (prev.size === 0 ? new Set([currentInvoiceId]) : prev));
+          }
+        })
+        .catch(() => setDrafts([]))
+        .finally(() => setLoading(false));
+    },
+    [currentInvoiceId],
+  );
 
   useEffect(() => {
     if (open) loadDrafts(customerId);
@@ -79,13 +86,25 @@ export function ConsolidateInvoiceDialog({
     });
   };
 
+  const chosen = drafts.filter((d) => selected.has(d.id));
+  // Only a discount in percent that every draft has stays.
+  const discountLost =
+    chosen.some((d) => d.discount_amount) &&
+    !chosen.every(
+      (d) => d.discount_type === "percentage" && d.discount_value === chosen[0].discount_value,
+    );
+
   const handleConsolidate = async () => {
     if (!customerId || selected.size < 2) return;
     setSaving(true);
     try {
       const res = await api.consolidateInvoices({
         customer_id: customerId,
-        invoice_ids: drafts.filter((d) => selected.has(d.id)).map((d) => d.id),
+        // The merged invoice starts with the oldest work; the list has the newest first.
+        invoice_ids: [...chosen]
+          .reverse()
+          .sort((a, b) => a.issue_date.localeCompare(b.issue_date))
+          .map((d) => d.id),
       });
       toast.success(t("invoices.consolidated"));
       onOpenChange(false);
@@ -105,23 +124,21 @@ export function ConsolidateInvoiceDialog({
             <Layers className="h-4 w-4" /> {t("invoices.consolidate")}
           </DialogTitle>
         </DialogHeader>
-        <div className="space-y-4 py-2">
+        {/* min-w-0: a long customer name is cut, instead of making the dialog wider. */}
+        <div className="min-w-0 space-y-4 py-2">
           <div className="space-y-1.5">
-            <span className="block text-sm font-medium">{t("invoices.customer")}</span>
-            <Select value={customerId || ""} onValueChange={(v) => v && setCustomerId(v)}>
-              <SelectTrigger className="w-full">
-                <SelectValue placeholder={t("invoices.select_customer")}>
-                  {customers.find((c) => c.id === customerId)?.name}
-                </SelectValue>
-              </SelectTrigger>
-              <SelectContent>
-                {customers.map((c) => (
-                  <SelectItem key={c.id} value={c.id}>
-                    {c.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <label htmlFor={customerFieldId} className="block text-sm font-medium">
+              {t("invoices.customer")}
+            </label>
+            <CustomerCombobox
+              id={customerFieldId}
+              value={customerId ?? ""}
+              onChange={(id) => {
+                if (id === customerId) return;
+                setCustomerId(id || null);
+                setSelected(new Set());
+              }}
+            />
           </div>
 
           <div className="space-y-1.5">
@@ -130,7 +147,7 @@ export function ConsolidateInvoiceDialog({
                 {t("invoices.consolidate_source_invoices")}
               </span>
               <span className="text-xs text-muted-foreground">
-                {t("common.selected", { count: selected.size.toString() })}
+                {plural("common.selected", selected.size)}
               </span>
             </div>
             <div className="max-h-64 overflow-y-auto rounded-lg border">
@@ -154,11 +171,14 @@ export function ConsolidateInvoiceDialog({
                       checked={selected.has(d.id)}
                       onCheckedChange={(checked) => toggle(d.id, checked === true)}
                     />
-                    <span className="text-sm font-medium truncate">{d.invoice_number}</span>
-                    <span className="text-xs text-muted-foreground truncate">
-                      {d.customer_name}
+                    <span className="text-sm font-medium truncate">
+                      {numberLabel(d.invoice_number)}
                     </span>
-                    <span className="ml-auto text-sm tabular-nums font-medium">
+                    {/* Drafts have no number yet: the date tells them apart, here and on the PDF. */}
+                    <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                      {formatDate(d.issue_date)}
+                    </span>
+                    <span className="ml-auto shrink-0 text-sm tabular-nums font-medium">
                       {formatCurrency(d.total, d.currency)}
                     </span>
                   </label>
@@ -166,6 +186,11 @@ export function ConsolidateInvoiceDialog({
               )}
             </div>
             <p className="text-xs text-muted-foreground">{t("invoices.consolidate_hint")}</p>
+            {discountLost && (
+              <p className="rounded-md bg-warning-soft p-3 text-xs text-warning">
+                {t("invoices.consolidate_discount_lost")}
+              </p>
+            )}
           </div>
         </div>
         <DialogFooter>

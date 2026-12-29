@@ -1,15 +1,35 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import { requirePermission } from "../middleware/auth";
+import { requireApiScope } from "../middleware/api-token-scope";
+import { hasPermission, requirePermission } from "../middleware/auth";
+import { mayHavePortalLink } from "../middleware/public-links";
 import { logActivity } from "../services/activity.service";
+import { readCsvUpload } from "../services/csv-reader";
+import { fieldColumn, importableFields, withFieldColumns } from "../services/custom-field-csv";
+import { customFieldValues } from "../services/custom-fields.service";
 import * as customerService from "../services/customer.service";
+import {
+  CUSTOMER_IMPORT_FIELDS,
+  planCustomerImport,
+  runCustomerImport,
+  suggestCustomerImportMapping,
+} from "../services/customer-import.service";
 import { deleteMethod, listMethodsForCustomer } from "../services/customer-payment-method.service";
+import { dispatchEvent } from "../services/outgoing-webhooks.service";
 import { buildStatementData, renderStatementHtml } from "../services/statement.service";
+import { listSentStatements, sendStatement } from "../services/statement-send.service";
 import { getTagsForItem, setItemTags } from "../services/tag.service";
+import type { CustomFieldValues } from "../types/custom-field";
 import type { Customer } from "../types/customer";
 import { buildCsv, type CsvColumn, csvHeaders } from "../utils/csv";
 import { parseCsv } from "../utils/csv-parser";
+import { currencyFor } from "../utils/currency-code";
 import { todayIso } from "../utils/date";
+import { isAddressList, MAX_EXTRA_EMAILS } from "../utils/email-address";
+import { RENDERED_DOCUMENT_CSP } from "../utils/html";
+import { customersHaveOwnSequence, numberSequence } from "../utils/invoice-number";
+import { publicOrigin } from "../utils/public-origin";
+import { refuseUploadInDemo } from "../utils/uploaded-file";
 
 const customers = new Hono();
 
@@ -35,10 +55,16 @@ customers.get("/", requirePermission("customers", "read"), (c) => {
   return c.json({ success: true, data });
 });
 
+customers.get("/counts", requirePermission("customers", "read"), (c) => {
+  return c.json({ success: true, data: customerService.countCustomers() });
+});
+
 // CSV export — before parameterized routes
-const customerCsvColumns: CsvColumn<Customer>[] = [
+const customerCsvColumns: CsvColumn<Customer & CustomFieldValues>[] = [
   { header: "Name", key: "name" },
+  { header: "Contact Person", key: "contact_person" },
   { header: "Email", key: "email" },
+  { header: "Extra Emails", key: "extra_emails" },
   { header: "Phone", key: "phone" },
   { header: "Address Line 1", key: "address_line1" },
   { header: "Address Line 2", key: "address_line2" },
@@ -59,7 +85,21 @@ customers.get("/export/csv", requirePermission("customers", "export"), (c) => {
 
   const headers = csvHeaders(`customers-${todayIso()}.csv`);
   for (const [k, v] of Object.entries(headers)) c.header(k, v);
-  return c.body(buildCsv(rows, customerCsvColumns));
+  return c.body(buildCsv(rows, withFieldColumns(customerCsvColumns, "customer")));
+});
+
+// The number the next invoice to a customer of this name gets (or would get at
+// `next`), for the customer form. null when the pattern has no sequence per customer.
+customers.get("/number-preview", requirePermission("customers", "read"), (c) => {
+  const next = c.req.query("next");
+  if (next !== undefined && (!/^\d{1,9}$/.test(next) || Number(next) < 1)) {
+    return c.json({ success: false, error: "next must be a whole number from 1" }, 400);
+  }
+  const name = (c.req.query("name") ?? "").slice(0, 255);
+  const data = customersHaveOwnSequence()
+    ? numberSequence("invoice", undefined, next === undefined ? undefined : Number(next), name)
+    : null;
+  return c.json({ success: true, data });
 });
 
 customers.get("/:id", requirePermission("customers", "read"), (c) => {
@@ -67,23 +107,46 @@ customers.get("/:id", requirePermission("customers", "read"), (c) => {
   if (!customer) {
     return c.json({ success: false, error: "Customer not found" }, 404);
   }
+  if (!mayHavePortalLink(c)) customer.portal_token = null;
   return c.json({ success: true, data: customer });
 });
 
 // --- Account statements ---
 
+// A statement lists the customer's invoices and payments.
+const mayReadInvoices = [
+  requirePermission("invoices", "read"),
+  requireApiScope("invoices", "read"),
+] as const;
+
 // Print-ready statement HTML for a date range (browser print → PDF), mirroring
 // the invoice `/preview` model. `from`/`to` are optional (default: year-to-date).
-customers.get("/:id/statement", requirePermission("customers", "read"), (c) => {
+customers.get("/:id/statement", requirePermission("customers", "read"), ...mayReadInvoices, (c) => {
   const { from, to } = statementRange(c.req.query("from"), c.req.query("to"));
   const html = renderStatementHtml(c.req.param("id"), from, to);
   if (!html) return c.json({ success: false, error: "Customer not found" }, 404);
-  c.header(
-    "Content-Security-Policy",
-    "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:;",
-  );
+  c.header("Content-Security-Policy", `${RENDERED_DOCUMENT_CSP};`);
   return c.html(html);
 });
+
+// The same statement as a PDF, printed by the PDF renderer (501 without one).
+customers.get(
+  "/:id/statement/pdf",
+  requirePermission("customers", "read"),
+  ...mayReadInvoices,
+  async (c) => {
+    const { from, to } = statementRange(c.req.query("from"), c.req.query("to"));
+    const id = c.req.param("id");
+    const data = buildStatementData(id, from, to);
+    const html = renderStatementHtml(id, from, to);
+    if (!data || !html) return c.json({ success: false, error: "Customer not found" }, 404);
+    const { documentPdfFileName, documentPdfResponse } = await import(
+      "../services/html-pdf.service"
+    );
+    const name = `${data.i18n.statement} ${data.customer.name} ${from} ${to}`;
+    return documentPdfResponse(html, documentPdfFileName(name));
+  },
+);
 
 const statementSendSchema = z.object({
   from: z.string().optional(),
@@ -93,67 +156,79 @@ const statementSendSchema = z.object({
   message: z.string().max(2000).optional(),
 });
 
-// Email the statement to the customer (inline HTML; no attachment, matching the
-// app's link/HTML email model — there is no server-side PDF generation).
-customers.post("/:id/statement/send", requirePermission("customers", "publish"), async (c) => {
+// Email the statement to the customer, with the PDF when there is a renderer.
+customers.post(
+  "/:id/statement/send",
+  requirePermission("customers", "publish"),
+  ...mayReadInvoices,
+  async (c) => {
+    const parsed = statementSendSchema.parse(await c.req.json().catch(() => ({})));
+    const result = await sendStatement(c.req.param("id"), {
+      ...statementRange(parsed.from, parsed.to),
+      toEmail: parsed.to_email?.trim(),
+      subject: parsed.subject,
+      message: parsed.message,
+      user: { id: c.get("userId"), name: c.get("user")?.username },
+    });
+    if (!result.success) return c.json({ success: false, error: result.error }, result.status);
+    return c.json({ success: true, data: { message: "Statement sent" } });
+  },
+);
+
+// The statements emailed to the customer, by hand or by the schedule.
+customers.get("/:id/statements", requirePermission("customers", "read"), (c) => {
   const id = c.req.param("id");
-  const parsed = statementSendSchema.parse(await c.req.json().catch(() => ({})));
-  const { from, to } = statementRange(parsed.from, parsed.to);
-
-  const data = buildStatementData(id, from, to);
-  if (!data) return c.json({ success: false, error: "Customer not found" }, 404);
-
-  const recipient = parsed.to_email?.trim() || data.customer.email;
-  if (!recipient) return c.json({ success: false, error: "No recipient email address" }, 400);
-
-  const { isEmailConfigured, sendEmail } = await import("../services/email.service");
-  if (!(await isEmailConfigured())) {
-    return c.json({ success: false, error: "Email is not configured" }, 400);
+  if (!customerService.getCustomer(id)) {
+    return c.json({ success: false, error: "Customer not found" }, 404);
   }
-
-  const { statementDeliveryEmail } = await import("../services/email-templates");
-  const email = statementDeliveryEmail({
-    company_name: data.company.name || "Inkvoice",
-    customer_name: data.customer.name,
-    period_from: data.period.from,
-    period_to: data.period.to,
-    closing_balance: data.closing_balance,
-    opening_balance: data.opening_balance,
-    currency: data.currency,
-    lines: data.lines,
-    labels: data.i18n,
-    custom_message: parsed.message,
-  });
-
-  const result = await sendEmail({
-    to: recipient,
-    subject: parsed.subject || email.subject,
-    html: email.html,
-    text: email.text,
-  });
-  if (!result.success) {
-    const msg = result.error || "Email could not be delivered";
-    return c.json({ success: false, error: msg }, msg === "SMTP is not configured" ? 400 : 502);
-  }
-  return c.json({ success: true, data: { message: "Statement sent" } });
+  return c.json({ success: true, data: listSentStatements(id) });
 });
 
+// Every text can be null, which clears it like an empty string: GET returns
+// null for an empty field, and what GET returns can go back in a PUT.
 const customerSchema = z.object({
   name: z.string().min(1).max(255),
-  email: z.string().email().optional().or(z.literal("")),
-  phone: z.string().max(50).optional().or(z.literal("")),
-  address_line1: z.string().max(255).optional().or(z.literal("")),
-  address_line2: z.string().max(255).optional().or(z.literal("")),
-  city: z.string().max(100).optional().or(z.literal("")),
-  state: z.string().max(100).optional().or(z.literal("")),
-  postal_code: z.string().max(20).optional().or(z.literal("")),
-  country: z.string().max(2).optional().or(z.literal("")),
-  tax_id: z.string().max(50).optional().or(z.literal("")),
-  notes: z.string().max(2000).optional().or(z.literal("")),
-  language: z.string().max(35).optional().or(z.literal("")),
-  default_template_id: z.string().max(64).optional().nullable().or(z.literal("")),
-  currency: z.string().max(3).optional().or(z.literal("")),
+  contact_person: z.string().max(255).nullish(),
+  email: z.string().email().or(z.literal("")).nullish(),
+  extra_emails: z
+    .string()
+    .max(3000)
+    .refine(
+      (value) => isAddressList(value, MAX_EXTRA_EMAILS),
+      `Enter up to ${MAX_EXTRA_EMAILS} email addresses, separated by commas`,
+    )
+    .nullish(),
+  phone: z.string().max(50).nullish(),
+  address_line1: z.string().max(255).nullish(),
+  address_line2: z.string().max(255).nullish(),
+  city: z.string().max(100).nullish(),
+  state: z.string().max(100).nullish(),
+  postal_code: z.string().max(20).nullish(),
+  country: z.string().max(2).nullish(),
+  tax_id: z.string().max(50).nullish(),
+  notes: z.string().max(2000).nullish(),
+  language: z.string().max(35).nullish(),
+  default_template_id: z.string().max(64).nullish(),
+  currency: z.string().max(3).nullish(),
+  statement_auto: z
+    .union([z.boolean(), z.literal(0), z.literal(1)])
+    .transform(Number)
+    .optional(),
+  // Which of the customer's addresses statements go to. On update, an omitted
+  // field keeps the stored ones and null goes back to the main address.
+  statement_to: z
+    .string()
+    .max(3000)
+    .refine(
+      (value) => isAddressList(value, MAX_EXTRA_EMAILS + 1),
+      `Enter up to ${MAX_EXTRA_EMAILS + 1} email addresses, separated by commas`,
+    )
+    .nullish(),
+  // The sequence the customer's next invoice takes. An omitted field keeps
+  // what is set, null goes back to the usual sequence.
+  invoice_number_next: z.number().int().min(1).max(999_999_999).nullish(),
   tags: z.array(z.string().trim().min(1).max(50)).max(30).optional(),
+  custom_fields: customFieldValues("customer"),
 });
 
 const tagListSchema = z.object({
@@ -163,6 +238,7 @@ const tagListSchema = z.object({
 customers.post("/", requirePermission("customers", "create"), async (c) => {
   const body = await c.req.json();
   const parsed = customerSchema.parse(body);
+  parsed.currency = currencyFor("customers", parsed.currency);
   const customer = customerService.createCustomer(parsed);
   logActivity({
     user_id: c.get("userId"),
@@ -172,12 +248,17 @@ customers.post("/", requirePermission("customers", "create"), async (c) => {
     resource_id: customer.id,
     metadata: { customer_name: customer.name },
   });
+  void dispatchEvent("customer.created", {
+    customer_id: customer.id,
+    customer_name: customer.name,
+  });
   return c.json({ success: true, data: customer }, 201);
 });
 
 customers.put("/:id", requirePermission("customers", "update"), async (c) => {
   const body = await c.req.json();
   const parsed = customerSchema.parse(body);
+  parsed.currency = currencyFor("customers", parsed.currency, c.req.param("id"));
   const customer = customerService.updateCustomer(c.req.param("id"), parsed);
   if (!customer) {
     return c.json({ success: false, error: "Customer not found" }, 404);
@@ -204,12 +285,15 @@ customers.put("/:id/tags", requirePermission("customers", "update"), async (c) =
   return c.json({ success: true, data: { tags: getTagsForItem(id, "customer") } });
 });
 
+const inUse = ({ by }: ReturnType<typeof customerService.deleteCustomer>) =>
+  by && { code: "CUSTOMER_IN_USE", data: { by } };
+
 customers.delete("/:id", requirePermission("customers", "delete"), (c) => {
   const id = c.req.param("id");
   const customer = customerService.getCustomer(id);
   const result = customerService.deleteCustomer(id);
   if (!result.success) {
-    return c.json({ success: false, error: result.error }, 409);
+    return c.json({ success: false, error: result.error, ...inUse(result) }, 409);
   }
   logActivity({
     user_id: c.get("userId"),
@@ -239,25 +323,10 @@ const batchSchema = z.object({
  * Splitting the steps keeps the client logic simple and lets us reject
  * malformed files before touching the DB.
  */
-const CUSTOMER_FIELDS = [
-  "name",
-  "email",
-  "phone",
-  "address_line1",
-  "address_line2",
-  "city",
-  "state",
-  "postal_code",
-  "country",
-  "tax_id",
-  "notes",
-] as const;
-type CustomerField = (typeof CUSTOMER_FIELDS)[number];
-
 const importMappingSchema = z.object({
   csv: z.string().min(1).max(5_000_000),
   /** Map CSV column index → customer field name. Indexes outside the file are ignored. */
-  mapping: z.record(z.string(), z.enum(CUSTOMER_FIELDS)),
+  mapping: z.record(z.string(), z.enum(CUSTOMER_IMPORT_FIELDS).or(fieldColumn("customer"))),
   dry_run: z.boolean().default(false),
 });
 
@@ -270,123 +339,79 @@ customers.post("/import/preview", requirePermission("customers", "create"), asyn
   if (file.size > 5_000_000) {
     return c.json({ success: false, error: "CSV file too large (max 5MB)" }, 400);
   }
-  const text = await file.text();
+  const { text, csv } = await readCsvUpload(file);
   const parsed = parseCsv(text);
   if (parsed.headers.length === 0) {
     return c.json({ success: false, error: "CSV has no header row" }, 400);
   }
 
-  // Heuristic auto-mapping: if a CSV header matches a known field name (case
-  // / whitespace insensitive), suggest it. The UI uses this as the default.
-  const suggested: Record<string, CustomerField> = {};
-  parsed.headers.forEach((h, i) => {
-    const norm = h.toLowerCase().trim().replace(/\s+/g, "_");
-    for (const f of CUSTOMER_FIELDS) {
-      if (norm === f || norm === f.replace("_", "")) {
-        suggested[String(i)] = f;
-        break;
-      }
-    }
-    // Common aliases
-    if (!suggested[String(i)]) {
-      if (norm === "vat" || norm === "vat_number" || norm === "tax_number") {
-        suggested[String(i)] = "tax_id";
-      } else if (norm === "zip" || norm === "zipcode") {
-        suggested[String(i)] = "postal_code";
-      } else if (norm === "address" || norm === "street") {
-        suggested[String(i)] = "address_line1";
-      }
-    }
-  });
-
   return c.json({
     success: true,
     data: {
+      csv,
       headers: parsed.headers,
       sample_rows: parsed.rows.slice(0, 5),
       total_rows: parsed.rows.length,
-      suggested_mapping: suggested,
-      available_fields: CUSTOMER_FIELDS,
+      suggested_mapping: suggestCustomerImportMapping(parsed.headers),
+      available_fields: CUSTOMER_IMPORT_FIELDS,
+      custom_fields: importableFields("customer"),
     },
   });
 });
 
 customers.post("/import", requirePermission("customers", "create"), async (c) => {
   const body = await c.req.json().catch(() => null);
+  // A dry run saves nothing.
+  if (body?.dry_run !== true) refuseUploadInDemo();
   const parsed = importMappingSchema.parse(body);
   const csv = parseCsv(parsed.csv);
   if (csv.headers.length === 0) {
     return c.json({ success: false, error: "CSV is empty" }, 400);
   }
 
-  // Resolve mapping: { columnIndex: field } → flat array of field-or-null per column
-  const mappingByIndex: (CustomerField | null)[] = csv.headers.map((_, i) => {
-    return parsed.mapping[String(i)] ?? null;
-  });
-
-  // The "name" field is required for every customer
-  if (!mappingByIndex.includes("name")) {
+  // Every customer needs a name, and a person's can be in two columns.
+  const nameFields = ["name", "first_name", "last_name"];
+  if (!csv.headers.some((_, i) => nameFields.includes(parsed.mapping[String(i)] ?? ""))) {
     return c.json({ success: false, error: "Mapping must include the 'name' field" }, 400);
   }
 
-  const errors: { row: number; reason: string }[] = [];
-  const validRows: Partial<Customer>[] = [];
-
-  csv.rows.forEach((row, idx) => {
-    const customer: Partial<Customer> = {};
-    mappingByIndex.forEach((field, colIdx) => {
-      if (field) {
-        const value = (row[colIdx] ?? "").trim();
-        if (value) (customer as Record<string, string>)[field] = value;
-      }
-    });
-    if (!customer.name) {
-      // Row +2 because header is row 1 and idx is 0-based
-      errors.push({ row: idx + 2, reason: "Missing required field 'name'" });
-      return;
+  const plan = planCustomerImport(csv.headers, csv.rows, parsed.mapping);
+  if (!hasPermission(c.get("user"), "customers", "update")) {
+    for (const { row, name } of plan.update.splice(0)) {
+      plan.errors.push({ row, reason: `${name} is there already, and you cannot edit customers` });
     }
-    if (customer.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customer.email)) {
-      errors.push({ row: idx + 2, reason: `Invalid email: ${customer.email}` });
-      return;
-    }
-    validRows.push(customer);
-  });
+  }
 
   if (parsed.dry_run) {
     return c.json({
       success: true,
       data: {
         dry_run: true,
-        would_create: validRows.length,
-        errors,
-        first_preview: validRows.slice(0, 3),
+        would_create: plan.create.length,
+        would_update: plan.update.length,
+        skipped_existing: plan.skipped_existing,
+        errors: plan.errors,
+        first_preview: plan.create.slice(0, 3),
       },
     });
   }
 
-  let created = 0;
-  for (const data of validRows) {
-    try {
-      customerService.createCustomer(data);
-      created++;
-    } catch (err) {
-      errors.push({
-        row: validRows.indexOf(data) + 2,
-        reason: err instanceof Error ? err.message : "Insert failed",
-      });
-    }
-  }
-
+  const done = runCustomerImport(plan);
   return c.json({
     success: true,
-    data: { created, failed: errors.length, errors },
+    data: {
+      ...done,
+      skipped_existing: plan.skipped_existing,
+      failed: plan.errors.length,
+      errors: plan.errors,
+    },
   });
 });
 
 customers.post("/batch", requirePermission("customers", "delete"), async (c) => {
   const body = await c.req.json();
   const parsed = batchSchema.parse(body);
-  const errors: { id: string; reason: string }[] = [];
+  const errors: { id: string; reason: string; code?: string; data?: unknown }[] = [];
   let succeeded = 0;
 
   for (const id of parsed.ids) {
@@ -394,7 +419,7 @@ customers.post("/batch", requirePermission("customers", "delete"), async (c) => 
     if (result.success) {
       succeeded++;
     } else {
-      errors.push({ id, reason: result.error || "Cannot delete" });
+      errors.push({ id, reason: result.error || "Cannot delete", ...inUse(result) });
     }
   }
 
@@ -412,6 +437,7 @@ customers.get("/:id/payment-methods", requirePermission("customers", "read"), (c
 
   const data = listMethodsForCustomer(id).map((m) => ({
     id: m.id,
+    method_type: m.method_type,
     brand: m.brand,
     last4: m.last4,
     exp_month: m.exp_month,
@@ -439,42 +465,54 @@ customers.delete(
 
 // --- Client portal access management ---
 
-customers.post("/:id/portal", requirePermission("customers", "update"), async (c) => {
-  const id = c.req.param("id");
-  const customer = customerService.getCustomer(id);
-  if (!customer) return c.json({ success: false, error: "Customer not found" }, 404);
+// Answers with the link, so it asks for all that mayHavePortalLink() does.
+customers.post(
+  "/:id/portal",
+  requirePermission("customers", "update"),
+  requirePermission("invoices", "update"),
+  requireApiScope("invoices", "write"),
+  requireApiScope("quotes", "write"),
+  async (c) => {
+    const id = c.req.param("id");
+    const customer = customerService.getCustomer(id);
+    if (!customer) return c.json({ success: false, error: "Customer not found" }, 404);
 
-  const result = customerService.enableCustomerPortal(id);
-  if (!result) return c.json({ success: false, error: "Customer not found" }, 404);
+    const result = customerService.enableCustomerPortal(id);
+    if (!result) return c.json({ success: false, error: "Customer not found" }, 404);
 
-  // Best-effort welcome email — don't fail the toggle if SMTP isn't configured.
-  let emailStatus: "sent" | "skipped" | "failed" = "skipped";
-  try {
-    const { isEmailConfigured, sendEmail } = await import("../services/email.service");
-    if ((await isEmailConfigured()) && customer.email) {
-      const { portalWelcomeEmail } = await import("../services/email-templates");
-      const { getSetting } = await import("../services/settings.service");
-      const baseUrl = getSetting("app_url") || `${new URL(c.req.url).origin}`;
-      const portalUrl = `${baseUrl}/portal/${result.token}`;
-      const tpl = portalWelcomeEmail({
-        company_name: getSetting("company_name") || "Inkvoice",
-        customer_name: customer.name,
-        portal_url: portalUrl,
-      });
-      const sent = await sendEmail({
-        to: customer.email,
-        subject: tpl.subject,
-        html: tpl.html,
-        text: tpl.text,
-      });
-      emailStatus = sent.success ? "sent" : "failed";
+    // Best-effort welcome email — don't fail the toggle if SMTP isn't configured.
+    let emailStatus: "sent" | "skipped" | "failed" = "skipped";
+    try {
+      const { isEmailConfigured, sendEmail } = await import("../services/email.service");
+      if ((await isEmailConfigured()) && customer.email) {
+        const { portalWelcomeEmail } = await import("../services/email-templates");
+        const { getSetting } = await import("../services/settings.service");
+        // The link carries the portal credential, so its host comes from the
+        // configured public address, never from the request alone.
+        const baseUrl = publicOrigin(c);
+        if (!baseUrl) throw new Error("public address unknown");
+        const portalUrl = `${baseUrl}/portal/${result.token}`;
+        const tpl = portalWelcomeEmail({
+          company_name: getSetting("company_name") || "Inkvoice",
+          customer_name: customer.name,
+          portal_url: portalUrl,
+          locale: customer.language || getSetting("locale"),
+        });
+        const sent = await sendEmail({
+          to: customer.email,
+          subject: tpl.subject,
+          html: tpl.html,
+          text: tpl.text,
+        });
+        emailStatus = sent.success ? "sent" : "failed";
+      }
+    } catch {
+      emailStatus = "failed";
     }
-  } catch {
-    emailStatus = "failed";
-  }
 
-  return c.json({ success: true, data: { token: result.token, email_status: emailStatus } });
-});
+    return c.json({ success: true, data: { token: result.token, email_status: emailStatus } });
+  },
+);
 
 customers.delete("/:id/portal", requirePermission("customers", "update"), (c) => {
   const ok = customerService.disableCustomerPortal(c.req.param("id"));

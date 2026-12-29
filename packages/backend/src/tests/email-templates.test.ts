@@ -3,7 +3,7 @@ import { unlinkSync } from "node:fs";
 import { closeDatabase, initDatabase } from "../database/connection";
 import { runMigrations } from "../database/migrations";
 import { seed } from "../database/seed";
-import { invoiceDeliveryEmail } from "../services/email-templates";
+import { invoiceDeliveryEmail, quoteDeliveryEmail } from "../services/email-templates";
 import { updateSettings } from "../services/settings.service";
 import { resetEnvCache } from "../utils/env";
 
@@ -52,6 +52,35 @@ describe("invoiceDeliveryEmail", () => {
     expect(result.text).toContain("John Doe");
   });
 
+  test("a paid one says so, and names no date to pay by", () => {
+    const email = (paid: boolean, locale: string) =>
+      invoiceDeliveryEmail({
+        company_name: "Acme Inc",
+        customer_name: "Jane",
+        invoice_number: "INV-001",
+        total: "100,00 €",
+        currency: "EUR",
+        due_date: "23.01.2027",
+        public_url: null,
+        locale,
+        paid,
+      });
+    for (const [locale, says] of [
+      ["en", "The invoice is paid in full."],
+      ["tr", "Faturanın tamamı ödendi."],
+      ["de", "Die Rechnung ist vollständig bezahlt."],
+      ["es", "La factura está pagada por completo."],
+      ["fr", "La facture est entièrement réglée."],
+    ]) {
+      for (const part of ["html", "text"] as const) {
+        expect(email(true, locale)[part]).toContain(says);
+        expect(email(true, locale)[part]).not.toContain("23.01.2027");
+        expect(email(false, locale)[part]).not.toContain(says);
+        expect(email(false, locale)[part]).toContain("23.01.2027");
+      }
+    }
+  });
+
   test("handles missing public_url", () => {
     const result = invoiceDeliveryEmail({
       company_name: "Acme Inc",
@@ -63,7 +92,7 @@ describe("invoiceDeliveryEmail", () => {
       public_url: null,
     });
 
-    expect(result.html).not.toContain("View Invoice");
+    expect(result.html).not.toContain("View invoice");
     expect(result.text).not.toContain("View invoice:");
   });
 
@@ -107,13 +136,103 @@ describe("invoiceDeliveryEmail", () => {
       expect(result.text).not.toContain("&#x2F;");
       expect(result.text).toContain("Hi Jane <Accounting>,");
 
-      // HTML body preserves slashes in URLs while still escaping <, >, & once.
-      expect(result.html).toContain("View it online at https://example.com/public/invoice/abc123.");
+      // HTML body preserves slashes in URLs while still escaping <, >, & once,
+      // and links the address without the full stop after it.
+      expect(result.html).toContain(
+        'View it online at <a href="https://example.com/public/invoice/abc123">https://example.com/public/invoice/abc123</a>.',
+      );
       expect(result.html).not.toContain("&#x2F;");
       expect(result.html).not.toContain("&amp;#x2F;");
       expect(result.html).toContain("Hi Jane &lt;Accounting&gt;,");
     } finally {
       updateSettings({ invoice_email_subject: "", invoice_email_body: "" });
+    }
+  });
+});
+
+describe("saved templates", () => {
+  const quote = {
+    company_name: "Acme",
+    customer_name: "Ann",
+    quote_number: "QT-7",
+    total: "$100.00",
+    currency: "USD",
+    valid_until: "2026-12-31",
+    public_url: "https://x.test/public/quote/t",
+  };
+
+  test("a quote uses its saved subject and body", () => {
+    updateSettings({
+      quote_email_subject: "Your quote {{quote_number}} from {{from_name}}",
+      quote_email_body: "Hi {{customer_name}},\n\nValid until {{valid_until}}: {{public_url}}",
+    });
+    try {
+      const email = quoteDeliveryEmail(quote);
+      expect(email.subject).toBe("Your quote QT-7 from Acme");
+      expect(email.text).toBe("Hi Ann,\n\nValid until 2026-12-31: https://x.test/public/quote/t");
+      expect(email.html).toContain('<a href="https://x.test/public/quote/t">');
+    } finally {
+      updateSettings({ quote_email_subject: "", quote_email_body: "" });
+    }
+  });
+
+  test("a total that names its currency by code says it once, saved or not", () => {
+    const body = "Total: {{total}} {{currency}}, {{ total }} {{ currency }} in {{currency}}";
+    const written = (total: string, currency: string) => {
+      const email = quoteDeliveryEmail({ ...quote, total, currency });
+      updateSettings({ quote_email_body: body });
+      try {
+        return [email.text, email.html, quoteDeliveryEmail({ ...quote, total, currency }).text];
+      } finally {
+        updateSettings({ quote_email_body: "" });
+      }
+    };
+    const [text, html, saved] = written("TRY 1,250.00", "TRY");
+    expect(text).toContain("- Total: TRY 1,250.00\n");
+    expect(html).not.toContain("> TRY</span>");
+    expect(saved).toBe("Total: TRY 1,250.00, TRY 1,250.00 in TRY");
+    // A dollar sign stands for several currencies, so the code stays.
+    const [dollars, dollarsHtml, dollarsSaved] = written("$100.00", "USD");
+    expect(dollars).toContain("- Total: $100.00 USD\n");
+    expect(dollarsHtml).toContain("> USD</span>");
+    expect(dollarsSaved).toBe("Total: $100.00 USD, $100.00 USD in USD");
+  });
+
+  test("a blank body keeps the bundled one, a blank subject the bundled subject", () => {
+    updateSettings({ quote_email_subject: "Angebot {{quote_number}}", quote_email_body: "" });
+    try {
+      const email = quoteDeliveryEmail(quote);
+      expect(email.subject).toBe("Angebot QT-7");
+      expect(email.text).toContain("Dear Ann,");
+      expect(email.html).toContain("View quote");
+    } finally {
+      updateSettings({ quote_email_subject: "" });
+    }
+
+    updateSettings({ invoice_email_body: "Pay {{invoice_number}} by {{due_date}}." });
+    try {
+      const email = invoiceDeliveryEmail({
+        company_name: "Acme",
+        customer_name: "Ann",
+        invoice_number: "INV-9",
+        total: "$5.00",
+        currency: "USD",
+        due_date: "2026-12-01",
+        public_url: null,
+      });
+      expect(email.subject).toBe("Invoice INV-9 from Acme");
+      expect(email.text).toBe("Pay INV-9 by 2026-12-01.");
+    } finally {
+      updateSettings({ invoice_email_body: "" });
+    }
+  });
+
+  test("an invoice template does not touch quote emails", () => {
+    updateSettings({ invoice_email_subject: "Invoice {{invoice_number}}" });
+    try {
+      expect(quoteDeliveryEmail(quote).subject).toBe("Quote QT-7 from Acme");
+    } finally {
+      updateSettings({ invoice_email_subject: "" });
     }
   });
 });

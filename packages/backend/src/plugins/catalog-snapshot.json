@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "generated_at": "2026-09-02T08:13:09.918Z",
+  "generated_at": "2026-12-22T12:38:36.608Z",
   "plugins": [
     {
       "id": "accounts-payable",
@@ -19,10 +19,44 @@
       "versions": []
     },
     {
+      "id": "camt-import",
+      "name": "Bank statements",
+      "tagline": "Import your bank's files and record the payments on your invoices.",
+      "description": "Import a file from your bank: CAMT.053, OFX or CSV. A payment that names\nthe invoice number and pays exactly what is open is recorded with its\ndate. The others wait in a list, with a suggestion where there is one, and\nyou put them on one invoice or on several. Money that went out can become\nan expense.\n\nOff until an admin turns it on. The file itself is not stored.\n",
+      "category": "billing",
+      "status": "available",
+      "availability": "both",
+      "requires_feature": null,
+      "icon": "FileCheck",
+      "docs": "https://github.com/pigontech/inkvoice/blob/main/docs/features/plugins.md",
+      "source": "https://github.com/pigontech/inkvoice/tree/main/packages/backend/src/plugins/camt-import",
+      "screenshots": [],
+      "latest": {
+        "version": "2.0.0",
+        "min_app": "0.9.0",
+        "released": "2026-12-26",
+        "changelog": "Reads OFX and CSV files too, and lists every payment, so that you can record the unclear ones by hand. Can email each customer a payment confirmation, and takes credit notes off what is open."
+      },
+      "versions": [
+        {
+          "version": "2.0.0",
+          "min_app": "0.9.0",
+          "released": "2026-12-26",
+          "changelog": "Reads OFX and CSV files too, and lists every payment, so that you can record the unclear ones by hand. Can email each customer a payment confirmation, and takes credit notes off what is open."
+        },
+        {
+          "version": "1.0.0",
+          "min_app": "0.7.0",
+          "released": "2026-12-19",
+          "changelog": "Reads CAMT.053 statements and records the payments that match an invoice exactly."
+        }
+      ]
+    },
+    {
       "id": "france",
-      "name": "France Managed PDP",
-      "tagline": "Send French e-invoices through a partner platform, no PDP contract needed.",
-      "description": "Routes French e-invoices through Inkvoice Cloud's partner PDP, covering\nregistration status and a monthly send and receive quota.\n\nFactur-X output, SIREN handling and French validation rules are built into\nthe self-hosted app. This plugin only provides the managed delivery path.\n",
+      "name": "France Managed Delivery",
+      "tagline": "Delivery of French e-invoices through an approved platform (planned).",
+      "description": "Planned: delivery of French e-invoices through an approved platform\n(plateforme agréée) connected to Inkvoice Cloud. It is not available yet, and\nenabling the plugin does not send anything over the French network.\n\nFactur-X output (EN 16931 profile), SIREN and SIRET fields on customers, the\nnotes a French invoice needs and the franchise en base exemption are built into\nthe self-hosted app today. Our French sample invoices are checked with version\n1.4.0.04 of the rules that FNFE-MPE publishes. Inkvoice does not send the file\nto your platform, and your platform has the last word.\n",
       "category": "compliance",
       "status": "available",
       "availability": "cloud",
@@ -35,22 +69,54 @@
         "version": "1.0.0",
         "min_app": "0.2.0",
         "released": "2026-06-08",
-        "changelog": "Managed PDP transport with registration status and monthly quota."
+        "changelog": "France settings page. Delivery through an approved platform is planned."
       },
       "versions": [
         {
           "version": "1.0.0",
           "min_app": "0.2.0",
           "released": "2026-06-08",
-          "changelog": "Managed PDP transport with registration status and monthly quota."
+          "changelog": "France settings page. Delivery through an approved platform is planned."
         }
       ]
     },
     {
+      "id": "macos-timer",
+      "name": "Mac Timer",
+      "tagline": "Start and stop your timer from the menu bar of your Mac.",
+      "description": "A small free app in the menu bar. Pick a project, start the timer, and the\nhours are in Inkvoice, ready for an invoice.\n\nNot built yet. The timer in the browser is enough for many people, so we want\nto see who would use a Mac app before we build one. If you would, vote for it.\n",
+      "category": "productivity",
+      "status": "planned",
+      "availability": "both",
+      "requires_feature": null,
+      "icon": "Clock",
+      "docs": "https://github.com/pigontech/inkvoice/blob/main/docs/features/plugins.md",
+      "source": null,
+      "screenshots": [],
+      "latest": null,
+      "versions": []
+    },
+    {
+      "id": "mollie-payments",
+      "name": "Mollie Payments",
+      "tagline": "Take iDEAL, Bancontact and card payments with your own Mollie account.",
+      "description": "Add your own Mollie keys, and customers pay from the invoice link with the\nmethods your account offers, such as iDEAL (which is becoming Wero),\nBancontact and cards. The payment is recorded on the invoice by itself.\n\nNot built yet. If you would take payments through Mollie, vote for it.\n",
+      "category": "billing",
+      "status": "planned",
+      "availability": "both",
+      "requires_feature": null,
+      "icon": "Receipt",
+      "docs": "https://github.com/pigontech/inkvoice/blob/main/docs/features/plugins.md",
+      "source": null,
+      "screenshots": [],
+      "latest": null,
+      "versions": []
+    },
+    {
       "id": "peppol",
       "name": "PEPPOL Managed Transport",
-      "tagline": "Send and receive PEPPOL documents without running your own access point.",
-      "description": "Routes your PEPPOL e-invoices through Inkvoice Cloud's managed access point,\nso you do not have to contract with a provider or operate an AS4 endpoint\nyourself. Includes a monthly send and receive quota.\n\nThe PEPPOL format itself is built into the self-hosted app. This plugin only\nprovides the managed delivery path.\n",
+      "tagline": "Send PEPPOL e-invoices without contracting your own access point.",
+      "description": "Sends your e-invoices over PEPPOL through Inkvoice Cloud's provider\n(peppol.sh), so you do not have to contract with a provider or operate an\naccess point yourself. Sending only: receiving PEPPOL documents is not\nsupported. Includes a monthly sending quota. The provider does not accept a\nsending company registered in France.\n\nThe PEPPOL format itself is built into the self-hosted app. This plugin only\nprovides the managed sending path.\n",
       "category": "compliance",
       "status": "available",
       "availability": "cloud",
@@ -63,14 +129,14 @@
         "version": "1.0.0",
         "min_app": "0.2.0",
         "released": "2026-06-08",
-        "changelog": "Managed PEPPOL access point with monthly quota and usage reporting."
+        "changelog": "Managed PEPPOL sending through peppol.sh, with a monthly quota and usage reporting."
       },
       "versions": [
         {
           "version": "1.0.0",
           "min_app": "0.2.0",
           "released": "2026-06-08",
-          "changelog": "Managed PEPPOL access point with monthly quota and usage reporting."
+          "changelog": "Managed PEPPOL sending through peppol.sh, with a monthly quota and usage reporting."
         }
       ]
     },
@@ -88,12 +154,24 @@
       "source": "https://github.com/pigontech/inkvoice/tree/main/packages/backend/src/plugins/time-tracker",
       "screenshots": [],
       "latest": {
-        "version": "1.0.0",
-        "min_app": "0.2.0",
-        "released": "2026-06-08",
-        "changelog": "Projects, manual and timer entries, billable rates, draft invoice from unbilled time."
+        "version": "1.0.6",
+        "min_app": "0.9.0",
+        "released": "2026-12-26",
+        "changelog": "Time billed on drafts that you merge stays billed on the merged invoice."
       },
       "versions": [
+        {
+          "version": "1.0.6",
+          "min_app": "0.9.0",
+          "released": "2026-12-26",
+          "changelog": "Time billed on drafts that you merge stays billed on the merged invoice."
+        },
+        {
+          "version": "1.0.5",
+          "min_app": "0.7.0",
+          "released": "2026-12-19",
+          "changelog": "Bills one line per time entry on request, and keeps the billed hours exact."
+        },
         {
           "version": "1.0.0",
           "min_app": "0.2.0",

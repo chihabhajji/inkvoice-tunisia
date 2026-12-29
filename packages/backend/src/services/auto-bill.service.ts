@@ -1,16 +1,32 @@
 import crypto from "node:crypto";
+import type Stripe from "stripe";
 import { getDb } from "../database/connection";
-import { outstandingBalance } from "../utils/currency";
+import { round2 } from "../utils/currency";
 import { todayIso } from "../utils/date";
 import { logger } from "../utils/logger";
+import { configuredPublicOrigin } from "../utils/public-origin";
 import { logActivity } from "./activity.service";
-import { getDefaultMethod } from "./customer-payment-method.service";
+import { forgetRevokedMethod, getDefaultMethod } from "./customer-payment-method.service";
+import { toPay } from "./discount-offer";
+import {
+  type AutoBillProblem,
+  autoBillFailedEmail,
+  autoBillReason,
+  mandateRevokedNote,
+} from "./email-templates";
 import { getInvoice } from "./invoice.service";
-import { sendInvoiceEmail } from "./invoice-send.service";
+import { emailFormats, oneLine, sendInvoiceEmail } from "./invoice-send.service";
 import { dispatchEvent } from "./outgoing-webhooks.service";
-import { recordPayment } from "./payment.service";
+import { type RecordPaymentResult, recordGatewayPayment } from "./payment.service";
+import { BY_SYSTEM, paymentMade } from "./payment-follow-up.service";
 import { getAutoBillGateways, getGateway } from "./payment-gateways/registry";
 import type { OffSessionResult } from "./payment-gateways/types";
+import {
+  clearPaymentProcessing,
+  getProcessingByReference,
+  getProcessingPayment,
+  markPaymentProcessing,
+} from "./payment-processing.service";
 import { getAllSettings, getSetting } from "./settings.service";
 
 /** Days after a soft decline to retry. Index is attemptNo - 1. */
@@ -101,15 +117,19 @@ function writeAttempt(row: {
  * `emailOutcome` is only meaningful for kind "declined": it says whether the
  * payment-link email actually went out, so this notification never claims a
  * delivery that did not happen.
+ *
+ * The activity log and the webhook always get the reason in English; the email
+ * is in the workspace's language.
  */
 async function notifyFailure(
   invoiceId: string,
   invoiceNumber: string,
-  reason: string,
+  problem: AutoBillProblem,
   kind: "declined" | "capture_unrecorded" = "declined",
-  emailOutcome?: { emailed: boolean; error?: string },
+  emailOutcome: { emailed: boolean; error?: string } = { emailed: false },
 ): Promise<void> {
   try {
+    const reason = autoBillReason(problem);
     logActivity({
       user_id: null,
       user_name: "System",
@@ -134,29 +154,17 @@ async function notifyFailure(
     const to = settings.company_email;
     if (!to) return;
 
-    const subject =
-      kind === "capture_unrecorded"
-        ? `Auto-billing captured a payment that needs reconciliation, invoice ${invoiceNumber}`
-        : `Auto-billing failed for invoice ${invoiceNumber}`;
-    const emailedPaymentLink = kind === "declined" && emailOutcome?.emailed === true;
-    const emailFailureSuffix =
-      kind === "declined" && emailOutcome?.emailed === false && emailOutcome.error
-        ? ` (${emailOutcome.error})`
-        : "";
-    const text =
-      kind === "capture_unrecorded"
-        ? `The saved card for invoice ${invoiceNumber} was charged (${reason}), but Inkvoice could not record the payment. Reconcile it at the payment provider manually, a refund may be required.`
-        : emailedPaymentLink
-          ? `The saved card for invoice ${invoiceNumber} could not be charged (${reason}). The customer has been emailed a payment link.`
-          : `The saved card for invoice ${invoiceNumber} could not be charged (${reason}). The customer could NOT be emailed a payment link${emailFailureSuffix}, reach out to them directly.`;
-    const html =
-      kind === "capture_unrecorded"
-        ? `<p>The saved card for invoice <strong>${invoiceNumber}</strong> was charged (${reason}), but Inkvoice could not record the payment.</p><p>Reconcile it at the payment provider manually. A refund may be required.</p>`
-        : emailedPaymentLink
-          ? `<p>The saved card for invoice <strong>${invoiceNumber}</strong> could not be charged (${reason}).</p><p>The customer has been emailed a payment link.</p>`
-          : `<p>The saved card for invoice <strong>${invoiceNumber}</strong> could not be charged (${reason}).</p><p>The customer could <strong>NOT</strong> be emailed a payment link${emailFailureSuffix}. Reach out to them directly.</p>`;
-
-    await sendEmail({ to, subject, text, html });
+    // From the server's own address: a scheduled charge has no request.
+    const origin = configuredPublicOrigin();
+    const { subject, html, text } = autoBillFailedEmail({
+      company_name: settings.company_name || "Inkvoice",
+      invoice_number: invoiceNumber,
+      problem,
+      link: kind === "declined" ? emailOutcome : undefined,
+      invoice_url: origin ? `${origin}/invoices/${invoiceId}` : null,
+      locale: settings.locale,
+    });
+    await sendEmail({ to, subject: oneLine(subject), html, text });
   } catch (err) {
     logger.warn({ err, invoiceId }, "Auto-bill failure notification did not send");
   }
@@ -173,7 +181,7 @@ async function notifyFailure(
 async function emailPaymentLinkAndNotify(
   invoiceId: string,
   invoiceNumber: string,
-  reason: string,
+  problem: AutoBillProblem,
 ): Promise<boolean> {
   let emailed = false;
   let error: string | undefined;
@@ -185,7 +193,7 @@ async function emailPaymentLinkAndNotify(
     error = err instanceof Error ? err.message : String(err);
     logger.warn({ err, invoiceId }, "Could not email the payment link after a failed charge");
   }
-  await notifyFailure(invoiceId, invoiceNumber, reason, "declined", { emailed, error });
+  await notifyFailure(invoiceId, invoiceNumber, problem, "declined", { emailed, error });
   return emailed;
 }
 
@@ -206,7 +214,7 @@ export async function attemptAutoBill(
   const invoice = getInvoice(invoiceId);
   if (!invoice)
     return { status: "skipped", errorCode: "invoice_not_found", emailedPaymentLink: false };
-  if (["draft", "voided", "paid", "complete"].includes(invoice.status)) {
+  if (["draft", "voided", "paid", "written_off", "complete"].includes(invoice.status)) {
     return {
       status: "skipped",
       errorCode: `invoice_status_${invoice.status}`,
@@ -218,9 +226,23 @@ export async function attemptAutoBill(
     return { status: "skipped", errorCode: "unsupported_currency", emailedPaymentLink: false };
   }
 
-  const balanceDue = outstandingBalance(invoice.total, invoice.amount_paid || 0, invoice.currency);
+  // Not while the customer contests it, and no payment link by email either.
+  if (invoice.disputed_at) {
+    return { status: "skipped", errorCode: "invoice_disputed", emailedPaymentLink: false };
+  }
+
+  // Never charge a saved card for what a credit note already took off.
+  // While its early-payment discount runs, the reduced amount settles it.
+  const { open, reduced } = toPay(invoiceId);
+  const balanceDue = reduced ?? open;
+  const cashDiscount = round2(open - balanceDue);
   if (balanceDue <= 0) {
     return { status: "skipped", errorCode: "no_balance_due", emailedPaymentLink: false };
+  }
+
+  // A bank debit for it is still settling: charging again would collect twice.
+  if (getProcessingPayment(invoiceId)) {
+    return { status: "skipped", errorCode: "payment_processing", emailedPaymentLink: false };
   }
 
   // Every branch from here down means "we could not bill this", which is not
@@ -230,21 +252,17 @@ export async function attemptAutoBill(
   // declined charge would.
   const method = getDefaultMethod(invoice.customer_id);
   if (!method) {
-    const emailedPaymentLink = await emailPaymentLinkAndNotify(
-      invoiceId,
-      invoice.invoice_number,
-      "no saved payment method on file",
-    );
+    const emailedPaymentLink = await emailPaymentLinkAndNotify(invoiceId, invoice.invoice_number, {
+      reason: "no_saved_method",
+    });
     return { status: "skipped", errorCode: "no_saved_method", emailedPaymentLink };
   }
 
   const gateway = getGateway(method.gateway);
   if (!gateway?.supportsAutoBill || !gateway.chargeOffSession) {
-    const emailedPaymentLink = await emailPaymentLinkAndNotify(
-      invoiceId,
-      invoice.invoice_number,
-      "the saved payment gateway cannot auto-bill",
-    );
+    const emailedPaymentLink = await emailPaymentLinkAndNotify(invoiceId, invoice.invoice_number, {
+      reason: "gateway_cannot_auto_bill",
+    });
     return { status: "skipped", errorCode: "gateway_cannot_auto_bill", emailedPaymentLink };
   }
 
@@ -254,20 +272,20 @@ export async function attemptAutoBill(
   // voluntary payments. getAutoBillGateways() is the one place that already
   // encodes "configured AND enabled AND capable of auto-bill".
   if (!getAutoBillGateways().some((g) => g.id === gateway.id)) {
-    const emailedPaymentLink = await emailPaymentLinkAndNotify(
-      invoiceId,
-      invoice.invoice_number,
-      "the payment gateway is disabled in Settings",
-    );
+    const emailedPaymentLink = await emailPaymentLinkAndNotify(invoiceId, invoice.invoice_number, {
+      reason: "gateway_disabled",
+    });
     return { status: "skipped", errorCode: "gateway_disabled", emailedPaymentLink };
   }
 
   const result = await gateway.chargeOffSession({
     invoiceId,
     amount: balanceDue,
+    cashDiscount,
     currency: invoice.currency,
     gatewayCustomerId: method.gateway_customer_id,
     gatewayMethodId: method.gateway_method_id,
+    methodType: method.method_type,
     attemptNo,
   });
 
@@ -287,6 +305,22 @@ export async function attemptAutoBill(
     nextRetryAt,
   });
 
+  if (result.status === "processing" && result.reference) {
+    // A SEPA debit was accepted. The invoice shows it as processing and is
+    // marked paid only when Stripe reports payment_intent.succeeded (see
+    // settleAutoBillIntent); nobody is emailed now.
+    markPaymentProcessing({
+      reference: result.reference,
+      invoice_id: invoiceId,
+      gateway: gateway.id,
+      method_type: method.method_type,
+      amount: balanceDue,
+      currency: invoice.currency,
+      source: "auto_bill",
+    });
+    return { ...result, emailedPaymentLink: false };
+  }
+
   if (result.status === "succeeded" && result.reference) {
     // This exact charge (same gateway reference) may already sit in the
     // payments table if a concurrent tick on the same attempt got here first,
@@ -298,9 +332,7 @@ export async function attemptAutoBill(
 
     if (!alreadyRecorded) {
       const fresh = getInvoice(invoiceId);
-      const freshBalance = fresh
-        ? outstandingBalance(fresh.total, fresh.amount_paid || 0, fresh.currency)
-        : balanceDue;
+      const freshBalance = fresh ? fresh.open_amount : balanceDue;
       if (freshBalance <= 0) {
         // The invoice was paid through another channel (for example the
         // customer paying the public invoice page) during the round trip to
@@ -314,33 +346,39 @@ export async function attemptAutoBill(
         await notifyFailure(
           invoiceId,
           invoice.invoice_number,
-          `refund required, reference ${result.reference} charged after the invoice was already settled elsewhere`,
+          { reason: "already_settled", reference: result.reference },
           "capture_unrecorded",
         );
         return { ...result, emailedPaymentLink: false };
       }
     }
 
-    let recorded: { success: boolean; error?: string };
+    let recorded: RecordPaymentResult;
     try {
-      recorded = recordPayment(invoiceId, {
-        // Record what the card was charged, which can be a fraction below the
-        // balance in a currency without decimals.
-        amount: result.amountCharged ?? balanceDue,
-        payment_date: todayIso(),
-        method: "card",
-        reference: result.reference,
-        notes: "Auto-billed via Stripe",
-      });
+      recorded = recordGatewayPayment(
+        invoiceId,
+        {
+          // Record what the card was charged, which can be a fraction below the
+          // balance in a currency without decimals.
+          amount: result.amountCharged ?? balanceDue,
+          payment_date: todayIso(),
+          method: method.method_type === "sepa_debit" ? "direct_debit" : "card",
+          reference: result.reference,
+          notes: "Auto-billed via Stripe",
+        },
+        cashDiscount,
+      );
     } catch (err) {
       if (!isUniqueConstraintViolation(err)) throw err;
       // ux_payments_invoice_reference rejected a duplicate (invoice_id,
       // reference). A concurrent tick already recorded this exact charge:
       // a no-op, not a fault.
-      recorded = { success: true };
+      return { ...result, emailedPaymentLink: false };
     }
 
-    if (!recorded.success) {
+    if (recorded.success) {
+      paymentMade({ invoiceId, payment: recorded.data, settled: recorded.settled }, BY_SYSTEM);
+    } else {
       // The card was charged but the invoice cannot take the payment. Give
       // this at least as much visibility as a decline: money actually left
       // the customer's card and needs reconciling, so notify the merchant
@@ -352,7 +390,11 @@ export async function attemptAutoBill(
       await notifyFailure(
         invoiceId,
         invoice.invoice_number,
-        `charge captured but not recorded (${recorded.error ?? "unknown error"}), reference ${result.reference}`,
+        {
+          reason: "not_recorded",
+          reference: result.reference,
+          error: recorded.error ?? "unknown error",
+        },
         "capture_unrecorded",
       );
     }
@@ -363,11 +405,9 @@ export async function attemptAutoBill(
   // the truth about whether that actually happened.
   let emailedPaymentLink = false;
   if (!canRetry) {
-    emailedPaymentLink = await emailPaymentLinkAndNotify(
-      invoiceId,
-      invoice.invoice_number,
-      result.errorCode ?? result.status,
-    );
+    emailedPaymentLink = await emailPaymentLinkAndNotify(invoiceId, invoice.invoice_number, {
+      reason: result.errorCode ?? result.status,
+    });
   }
 
   return { ...result, emailedPaymentLink };
@@ -390,6 +430,8 @@ export async function processAutoBillRetries(): Promise<{
       `SELECT invoice_id, recurring_id, MAX(attempt_no) AS attempt_no
        FROM auto_bill_attempts
        WHERE next_retry_at IS NOT NULL AND next_retry_at <= ?
+         -- A retry that comes due during a dispute waits for its end.
+         AND invoice_id NOT IN (SELECT id FROM invoices WHERE disputed_at IS NOT NULL)
        GROUP BY invoice_id`,
     )
     .all(now) as { invoice_id: string; recurring_id: string | null; attempt_no: number }[];
@@ -423,4 +465,166 @@ export async function processAutoBillRetries(): Promise<{
   }
 
   return { retried, succeeded };
+}
+
+/** The SEPA failure code for a mandate the customer revoked at their bank. */
+export const MANDATE_REVOKED_CODES = new Set(["debit_not_authorized"]);
+
+/**
+ * Stripe repeats a message for three days, and the owner can send one again
+ * weeks later. `failedAt` is when the debit failed, in seconds.
+ */
+const isOldFailure = (failedAt: number | undefined) =>
+  failedAt !== undefined && failedAt < Date.now() / 1000 - 86400;
+
+/**
+ * A bank debit failed after it was accepted. A revoked mandate is forgotten
+ * and the customer is asked to set up a new one (never retried); any other
+ * failure leaves the invoice open for the customer and tells the merchant.
+ * Of a failure from days ago only the merchant hears, and nobody does once
+ * the invoice is settled in another way.
+ */
+export async function reportDebitFailure(
+  invoiceId: string,
+  intent: Stripe.PaymentIntent,
+  code: string,
+  failedAt?: number,
+): Promise<{ emailed: boolean }> {
+  const invoice = getInvoice(invoiceId);
+  if (!invoice) return { emailed: false };
+  const methodId =
+    typeof intent.payment_method === "string" ? intent.payment_method : intent.payment_method?.id;
+  const revoked = MANDATE_REVOKED_CODES.has(code);
+  if (revoked && methodId) forgetRevokedMethod("stripe", methodId);
+  if (!["sent", "partially_paid", "overdue"].includes(invoice.status)) return { emailed: false };
+
+  let emailed = false;
+  let error: string | undefined;
+  if (!isOldFailure(failedAt)) {
+    try {
+      const sent = await sendInvoiceEmail(invoiceId, {
+        ...(revoked
+          ? { message: mandateRevokedNote(emailFormats(invoice, getAllSettings()).locale) }
+          : {}),
+      });
+      emailed = sent.success;
+      if (!sent.success) error = sent.error;
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+      logger.warn({ err, invoiceId }, "Could not email the customer after a failed debit");
+    }
+  }
+  await notifyFailure(
+    invoiceId,
+    invoice.invoice_number,
+    revoked ? { reason: "mandate_revoked" } : { reason: "debit_failed", error: code },
+    "declined",
+    { emailed, error },
+  );
+  return { emailed };
+}
+
+/**
+ * Stripe reported how an auto-bill debit that was processing ended. Success
+ * records the payment; a revoked mandate stops the dunning and asks the
+ * customer for a new one; any other failure is retried on the usual schedule
+ * while attempts remain, unless it is days old. Returns whether a payment was
+ * recorded.
+ */
+export async function settleAutoBillIntent(
+  type: "payment_intent.succeeded" | "payment_intent.payment_failed",
+  intent: Stripe.PaymentIntent,
+  happenedAt?: number,
+): Promise<boolean> {
+  const invoiceId = intent.metadata?.invoice_id;
+  if (!invoiceId) return false;
+  const db = getDb();
+  const attempt = db
+    .query(
+      `SELECT attempt_no, recurring_id, payment_method_id, status FROM auto_bill_attempts
+       WHERE invoice_id = ? AND gateway_reference = ? ORDER BY attempt_no DESC LIMIT 1`,
+    )
+    .get(invoiceId, intent.id) as {
+    attempt_no: number;
+    recurring_id: string | null;
+    payment_method_id: string | null;
+    status: string;
+  } | null;
+  const pending = getProcessingByReference(intent.id);
+  // Only a charge that was left processing settles here. A card charge that
+  // succeeded at once was already recorded by attemptAutoBill.
+  if (!pending && attempt?.status !== "processing") return false;
+  clearPaymentProcessing(intent.id);
+
+  if (type === "payment_intent.succeeded") {
+    if (attempt) {
+      db.run(
+        "UPDATE auto_bill_attempts SET status = 'succeeded', settled_at = datetime('now') WHERE invoice_id = ? AND attempt_no = ?",
+        [invoiceId, attempt.attempt_no],
+      );
+    }
+    if (paymentAlreadyRecorded(invoiceId, intent.id)) return false;
+    const currency = intent.currency?.toUpperCase() || pending?.currency || "EUR";
+    const { agreedDiscount, enteredFrom, fromStripeAmount, stripeDay } = await import(
+      "./stripe.service"
+    );
+    const amount = fromStripeAmount(intent.amount_received || intent.amount, currency);
+    let recorded: RecordPaymentResult;
+    try {
+      recorded = recordGatewayPayment(
+        invoiceId,
+        {
+          amount,
+          payment_date: stripeDay(happenedAt),
+          method: pending?.method_type === "card" ? "card" : "direct_debit",
+          reference: intent.id,
+          notes: "Auto-billed via Stripe",
+        },
+        agreedDiscount(intent.metadata),
+        enteredFrom(intent.created),
+      );
+    } catch (err) {
+      if (!isUniqueConstraintViolation(err)) throw err;
+      return false;
+    }
+    if (!recorded.success) {
+      const invoice = getInvoice(invoiceId);
+      await notifyFailure(
+        invoiceId,
+        invoice?.invoice_number ?? invoiceId,
+        {
+          reason: "debit_not_recorded",
+          reference: intent.id,
+          error: recorded.error ?? "unknown error",
+        },
+        "capture_unrecorded",
+      );
+      return false;
+    }
+    paymentMade({ invoiceId, payment: recorded.data, settled: recorded.settled }, BY_SYSTEM);
+    return true;
+  }
+
+  const code =
+    intent.last_payment_error?.code ?? intent.last_payment_error?.decline_code ?? "payment_failed";
+  const revoked = MANDATE_REVOKED_CODES.has(code);
+  const attemptNo = attempt?.attempt_no ?? 1;
+  const canRetry = !revoked && attemptNo < MAX_ATTEMPTS && !isOldFailure(happenedAt);
+  if (attempt) {
+    db.run(
+      `UPDATE auto_bill_attempts SET status = ?, error_code = ?, error_message = ?, next_retry_at = ?
+       WHERE invoice_id = ? AND attempt_no = ?`,
+      [
+        revoked || !canRetry ? "hard_failed" : "soft_failed",
+        code,
+        intent.last_payment_error?.message?.slice(0, 500) ?? null,
+        canRetry ? isoDaysFromNow(RETRY_OFFSET_DAYS[attemptNo - 1]) : null,
+        invoiceId,
+        attemptNo,
+      ],
+    );
+  }
+  if (canRetry) return false;
+  await reportDebitFailure(invoiceId, intent, code, happenedAt);
+  return false;
 }

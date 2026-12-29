@@ -6,11 +6,25 @@ import { createApp } from "./app";
 import { closeDatabase, initDatabase } from "./database/connection";
 import { runMigrations } from "./database/migrations";
 import { seed, seedDemoDataIfEmpty } from "./database/seed";
+import { serveAssets } from "./middleware/assets";
+import { MAX_BODY_BYTES } from "./middleware/body-limits";
 import { runPluginMigrations } from "./plugins/runner";
+import { isDestructiveDbOpsEnabled } from "./routes/export";
 import { startScheduler, stopScheduler } from "./services/scheduler";
 import { getEnv } from "./utils/env";
 import { logger } from "./utils/logger";
 import { flushSentry, initSentry } from "./utils/sentry";
+
+/** Opens the port for the app. */
+export function listen(app: Hono, address: { port: number; hostname: string }) {
+  return serve({
+    ...address,
+    fetch: app.fetch,
+    // Bun refuses more than 128 MB unless told otherwise, and a backup to
+    // restore can be larger. Without restore, nothing needs more.
+    maxRequestBodySize: isDestructiveDbOpsEnabled() ? MAX_BODY_BYTES : undefined,
+  });
+}
 
 /**
  * Serve the SPA + API for a prepared app and handle graceful shutdown.
@@ -30,22 +44,7 @@ export async function startServer(app: Hono, shutdownFn: () => void): Promise<vo
     // Vite emits content-hashed filenames under /assets, so they are immutable
     // and safe to cache aggressively for a year.
     const resolvedDist = resolve(frontendDist);
-    app.get("/assets/*", async (c) => {
-      const filePath = resolve(frontendDist, `.${c.req.path}`);
-      if (!filePath.startsWith(resolvedDist)) {
-        return c.notFound();
-      }
-      const file = Bun.file(filePath);
-      if (await file.exists()) {
-        return new Response(file, {
-          headers: {
-            "Content-Type": file.type || "application/octet-stream",
-            "Cache-Control": "public, max-age=31536000, immutable",
-          },
-        });
-      }
-      return c.notFound();
-    });
+    app.get("/assets/*", serveAssets(frontendDist));
 
     // Files copied from public/ live at the dist root (favicon, manifest, sw,
     // robots…). Serve them directly so browsers and the install banner can
@@ -91,11 +90,7 @@ export async function startServer(app: Hono, shutdownFn: () => void): Promise<vo
 
   logger.info({ host: env.HOST, port: env.PORT }, "Server starting");
 
-  const server = serve({
-    fetch: app.fetch,
-    port: env.PORT,
-    hostname: env.HOST,
-  });
+  const server = listen(app, { port: env.PORT, hostname: env.HOST });
 
   logger.info({ url: `http://${env.HOST}:${env.PORT}` }, "Server running");
 

@@ -20,6 +20,7 @@ beforeAll(async () => {
   process.env.ADMIN_USER = "admin";
   process.env.ADMIN_PASS = "autobilltestpass";
   process.env.JWT_SECRET = "test-secret-key-that-is-at-least-32-chars-long";
+  process.env.RATE_LIMIT_ENABLED = "false";
   resetEnvCache();
 
   initDatabase();
@@ -254,6 +255,7 @@ describe("card capture from checkout", () => {
           paymentMethods: {
             retrieve: async () => ({
               id: "pm_captured",
+              customer: "cus_captured",
               card: { brand: "mastercard", last4: "5555", exp_month: 4, exp_year: 2031 },
             }),
             detach: async () => ({}),
@@ -813,6 +815,8 @@ describe("attemptAutoBill", () => {
     const inv = sentInvoiceFor(bare, 42);
 
     const emailCalls: string[] = [];
+    // A copy, not the module namespace: mock.module swaps the namespace's live
+    // bindings, so restoring from it would put the mock back for later files.
     const realSend = { ...(await import("../services/invoice-send.service")) };
     mock.module("../services/invoice-send.service", () => ({
       ...realSend,

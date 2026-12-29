@@ -1,5 +1,7 @@
 import type { Transporter } from "nodemailer";
+import { isEmailAddress } from "../utils/email-address";
 import { getEnv } from "../utils/env";
+import { getSetting } from "./settings.service";
 
 // `nodemailer` is heavy to load (~25ms on Bun); defer it until the first
 // outgoing email so cold start stays fast for instances that never use SMTP.
@@ -8,6 +10,16 @@ import { getEnv } from "../utils/env";
 // registering a resolver via `setTenantSmtpResolver`. Standalone installs
 // fall back to the process env (`SMTP_HOST`, `SMTP_USER`, …); if no resolver
 // is installed we behave like standalone.
+//
+// Extension point: a hosting deployment can also register a fallback sender
+// via `setFallbackMailSender`, which delivers mail for a workspace that has no
+// SMTP server of its own (for example through the host's mail service). It is
+// consulted only when no SMTP configuration resolves. A standalone install has
+// none registered. Mirrors setTenantSmtpResolver and setSystemMailSender.
+//
+// Extension point: `setMailDeliveryListener` hears what became of every email
+// a mail server or the fallback sender took, so a host can keep a delivery log
+// and send a failed one again. A standalone install has none registered.
 
 export interface ResolvedSmtp {
   host: string;
@@ -27,6 +39,46 @@ export interface ResolvedSmtp {
 
 export type TenantSmtpResolver = () => Promise<ResolvedSmtp | null>;
 
+export interface OutgoingEmail {
+  to: string;
+  /** Copy recipients, already checked (see `readCc`). */
+  cc?: string[];
+  /** Hidden copy recipients, already checked (see `readBcc`). */
+  bcc?: string[];
+  subject: string;
+  html: string;
+  text?: string;
+  /** Per-send override for the From header. Falls back to resolved fromAddress/user. */
+  from?: string;
+  /** Per-send Reply-To header. Falls back to the `email_reply_to` setting. */
+  replyTo?: string;
+  /** Attachments (e.g. ZUGFeRD hybrid PDF or XRechnung XML). */
+  attachments?: Array<{ filename: string; content: Buffer | Uint8Array; contentType: string }>;
+}
+
+export type SendEmailResult =
+  | { success: true; accepted?: string[]; rejected?: string[]; message_id?: string }
+  | {
+      success: false;
+      error: string;
+      /** Only the main address was refused: someone in CC has the email. */
+      cc_delivered?: true;
+      /** "unknown" when the server never answered, so the email may have gone out. */
+      delivery_state?: "failed" | "unknown";
+    };
+
+export type MailResult = SendEmailResult;
+
+export interface FallbackMailSender {
+  /** Whether a message could be delivered now without an SMTP server. */
+  isAvailable(): Promise<boolean>;
+  /**
+   * Deliver the message. Return null when this sender cannot take it, and the
+   * send reports that SMTP is not configured, as it would without a fallback.
+   */
+  send(message: OutgoingEmail): Promise<SendEmailResult | null>;
+}
+
 let tenantSmtpResolver: TenantSmtpResolver | null = null;
 
 /** An overlay registers this so per-request sends look up tenant SMTP. */
@@ -35,6 +87,37 @@ export function setTenantSmtpResolver(resolver: TenantSmtpResolver | null): void
   // Invalidate any cached transporters when the resolver changes.
   envTransporterPromise = null;
   tenantTransporterCache.clear();
+}
+
+let fallbackMailSender: FallbackMailSender | null = null;
+
+/** A hosting deployment registers this to send for workspaces without SMTP. */
+export function setFallbackMailSender(sender: FallbackMailSender | null): void {
+  fallbackMailSender = sender;
+}
+
+/** One email a mail server ("smtp") or the fallback sender took, and how it went. */
+export interface MailDelivery {
+  via: "smtp" | "fallback";
+  message: OutgoingEmail;
+  result: SendEmailResult;
+}
+
+export type MailDeliveryListener = (delivery: MailDelivery) => void;
+
+let mailDeliveryListener: MailDeliveryListener | null = null;
+
+/** A hosting deployment registers this to log deliveries. It runs in the send's context. */
+export function setMailDeliveryListener(listener: MailDeliveryListener | null): void {
+  mailDeliveryListener = listener;
+}
+
+function reportDelivery(delivery: MailDelivery): void {
+  try {
+    mailDeliveryListener?.(delivery);
+  } catch {
+    // A log that fails must never fail the send it describes.
+  }
 }
 
 // Process-wide cache for the env-based (self-hosted) transporter.
@@ -103,46 +186,42 @@ async function getTransporterForActiveContext(): Promise<{
 
 export async function isEmailConfigured(): Promise<boolean> {
   const cfg = await resolveActiveSmtp();
-  return !!cfg;
+  if (cfg) return true;
+  return fallbackMailSender ? fallbackMailSender.isAvailable() : false;
 }
 
-export type MailResult =
-  | { success: true; accepted?: string[]; rejected?: string[]; message_id?: string }
-  | { success: false; error: string; delivery_state?: "failed" | "unknown" };
+export async function sendEmail(opts: OutgoingEmail): Promise<SendEmailResult> {
+  const result = await getTransporterForActiveContext();
+  if (!result) {
+    const sent = fallbackMailSender ? await fallbackMailSender.send(opts) : null;
+    if (sent) reportDelivery({ via: "fallback", message: opts, result: sent });
+    return sent ?? { success: false, error: "SMTP is not configured", delivery_state: "failed" };
+  }
 
-export async function sendEmail(opts: {
-  to: string;
-  cc?: string[];
-  subject: string;
-  html: string;
-  text?: string;
-  /** Per-send override for the From header. Falls back to resolved fromAddress/user. */
-  from?: string;
-  /** Per-send Reply-To header. */
-  replyTo?: string;
-  /** File attachments. */
-  attachments?: Array<{ filename: string; content: Buffer | Uint8Array; contentType: string }>;
-}): Promise<MailResult> {
+  const { transporter, cfg } = result;
+  // The name only joins a bare address: SMTP_FROM and a per-send From can be a
+  // full sender ("Ada <ada@example.com>") already.
+  const address = opts.from || cfg.fromAddress || cfg.user;
+  const company = getSetting("company_name")?.trim();
+  const name =
+    cfg.fromName ||
+    getSetting("email_from_name")?.trim() ||
+    // What a new install is called until somebody fills in the company.
+    (company === "My Company" ? undefined : company);
+  const from = name && address && isEmailAddress(address) ? { name, address } : address;
+  const replyTo = getSetting("email_reply_to")?.trim();
+
+  let sent: SendEmailResult;
   try {
-    const result = await getTransporterForActiveContext();
-    if (!result) {
-      return { success: false, error: "SMTP is not configured", delivery_state: "failed" };
-    }
-
-    const { transporter, cfg } = result;
-    const from =
-      opts.from ||
-      (cfg.fromName ? `"${cfg.fromName}" <${cfg.fromAddress}>` : cfg.fromAddress) ||
-      cfg.user;
-
     const info = await transporter.sendMail({
       from,
       to: opts.to,
-      cc: opts.cc,
+      cc: opts.cc?.length ? opts.cc : undefined,
+      bcc: opts.bcc?.length ? opts.bcc : undefined,
       subject: opts.subject,
       html: opts.html,
       text: opts.text,
-      replyTo: opts.replyTo,
+      replyTo: opts.replyTo || (replyTo && isEmailAddress(replyTo) ? replyTo : undefined),
       attachments: opts.attachments?.map((a) => ({
         filename: a.filename,
         content: Buffer.isBuffer(a.content) ? a.content : Buffer.from(a.content),
@@ -151,14 +230,25 @@ export async function sendEmail(opts: {
     });
     const addresses = (values: unknown): string[] =>
       Array.isArray(values) ? values.filter((v): v is string => typeof v === "string") : [];
-    return {
-      success: true,
-      accepted: addresses(info.accepted),
-      rejected: addresses(info.rejected),
-      message_id: info.messageId,
-    };
+    // A server can take the copies and still refuse the customer's address.
+    const refused = ((info?.rejected ?? []) as Array<string | { address: string }>).map((r) =>
+      (typeof r === "string" ? r : r.address).toLowerCase(),
+    );
+    sent = refused.some((address) => opts.to.toLowerCase().includes(address))
+      ? {
+          success: false,
+          error: `The mail server refused ${opts.to}`,
+          delivery_state: "failed",
+          ...(opts.cc?.some((cc) => !refused.includes(cc.toLowerCase())) && { cc_delivered: true }),
+        }
+      : {
+          success: true,
+          accepted: addresses(info?.accepted),
+          rejected: refused,
+          message_id: info?.messageId,
+        };
   } catch (err) {
-    return {
+    sent = {
       success: false,
       error: err instanceof Error ? err.message : "Failed to send email",
       delivery_state:
@@ -167,6 +257,8 @@ export async function sendEmail(opts: {
           : "unknown",
     };
   }
+  reportDelivery({ via: "smtp", message: opts, result: sent });
+  return sent;
 }
 
 export async function testConnection(): Promise<

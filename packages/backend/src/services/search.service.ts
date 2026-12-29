@@ -1,4 +1,6 @@
 import { getDb } from "../database/connection";
+import { foundIn, searchPattern } from "../utils/search-text";
+import { searchFields } from "./custom-fields.service";
 
 export type SearchKind = "invoice" | "customer" | "product";
 
@@ -24,7 +26,7 @@ export interface SearchHit {
  */
 export function search(
   query: string,
-  options: { kind?: SearchKind; limit?: number } = {},
+  options: { kind?: SearchKind; kinds?: readonly SearchKind[]; limit?: number } = {},
 ): SearchHit[] {
   const db = getDb();
   const limit = Math.min(Math.max(1, options.limit ?? 20), 100);
@@ -34,7 +36,7 @@ export function search(
     .get();
   if (!ftsExists) return [];
 
-  const trimmed = query.trim();
+  const trimmed = query.replaceAll("\0", "").trim();
   if (trimmed.length === 0) return [];
 
   // Sanitize: FTS5's MATCH chokes on bare special characters. Wrap each token
@@ -53,6 +55,12 @@ export function search(
     conditions.push("kind = ?");
     params.push(options.kind);
   }
+  // The kinds the caller may see at all. Omit for no restriction.
+  if (options.kinds) {
+    if (options.kinds.length === 0) return [];
+    conditions.push(`kind IN (${options.kinds.map(() => "?").join(", ")})`);
+    params.push(...options.kinds);
+  }
 
   const rows = db
     .query(
@@ -64,6 +72,33 @@ export function search(
     )
     .all(...params, limit) as { kind: SearchKind; id: string; snippet: string; rank: number }[];
 
+  // The index knows a word only from its first letter on, and not every way to
+  // type one ("strasse" for "Straße"). It doesn't have the custom fields either.
+  // So names and fields that hold the text follow, after its hits.
+  const pattern = searchPattern(trimmed);
+  const found = new Set(rows.map((row) => row.id));
+  const add = (kind: SearchKind, hits: (pattern: string) => { id: string; value: string }[]) => {
+    if (options.kind && options.kind !== kind) return;
+    if (options.kinds && !options.kinds.includes(kind)) return;
+    if (!pattern || rows.length >= limit) return;
+    for (const { id, value } of hits(pattern)) {
+      if (found.has(id) || rows.length >= limit) continue;
+      found.add(id);
+      rows.push({ kind, id, snippet: value, rank: 0 });
+    }
+  };
+  const named = (table: "customers" | "products") => (wanted: string) =>
+    db
+      .query(
+        `SELECT id, name AS value FROM ${table} WHERE ${foundIn("name")}
+         ORDER BY created_at DESC LIMIT ?`,
+      )
+      .all(wanted, limit) as { id: string; value: string }[];
+  add("customer", named("customers"));
+  add("product", named("products"));
+  for (const kind of ["invoice", "customer"] as const) {
+    add(kind, (wanted) => searchFields(kind, wanted, limit));
+  }
   if (rows.length === 0) return [];
 
   // Resolve titles by joining each id back to its source table.

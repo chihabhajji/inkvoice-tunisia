@@ -397,17 +397,17 @@ CREATE INDEX idx_tax_definitions_active ON tax_definitions(is_active);
 - `PUT    /api/v1/templates/:id/default` — Set as default
 - `POST   /api/v1/templates/:id/preview` — Preview template with sample data
 
-### Settings
+### Settings (owners and the Admin role)
 - `GET    /api/v1/settings` — Get all settings
 - `PUT    /api/v1/settings` — Update settings (batch)
 - `POST   /api/v1/settings/logo` — Upload company logo
 
-### Users (Admin only)
+### Users (owners and the Admin role; only an owner adds, changes or removes an owner, `403 OWNER_ONLY` otherwise)
 - `GET    /api/v1/users` — List users
 - `POST   /api/v1/users` — Create user
 - `PUT    /api/v1/users/:id` — Update user
 - `DELETE /api/v1/users/:id` — Delete user
-- `PUT    /api/v1/users/:id/permissions` — Update user permissions
+- `PUT    /api/v1/users/:id/permissions` — Update legacy per-user permissions (owners only)
 
 ### Dashboard
 - `GET    /api/v1/dashboard/stats` — Overview stats (total revenue, invoice counts by status, etc.)
@@ -439,7 +439,7 @@ PORT=3000                            # Server port
 HOST=0.0.0.0                         # Server host
 
 # Security
-SESSION_TTL=3600                     # JWT token lifetime in seconds (default: 1 hour)
+SESSION_TTL=3600                     # How long a browser stays signed in, in seconds (default: 1 hour)
 COOKIE_SECURE=true                   # Use secure cookies (false for HTTP dev)
 ENABLE_HSTS=false                    # Enable HSTS header
 RATE_LIMIT_ENABLED=true              # Enable login rate limiting
@@ -496,7 +496,7 @@ The app supports multiple languages via a lightweight, custom i18n system (no ex
 - Translation files: `packages/frontend/src/i18n/en.ts` (English, source of truth for types) plus `tr.ts`, `es.ts`, `de.ts`, `fr.ts` matching its shape
 - Context & hook: `packages/frontend/src/i18n/index.ts` exports `useTranslation()` hook
 - Provider: `packages/frontend/src/i18n/I18nProvider.tsx` wraps the app in `main.tsx`
-- Language preference stored in `localStorage` under key `inkvoice-lang`
+- Language preference stored in `localStorage` under key `inkvoice-lang` and in the user's account; until one is picked, the app opens in the browser's language (`getLanguage()`)
 - Language switcher in the Header component (globe icon)
 
 ### Translation Key Structure

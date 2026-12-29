@@ -1,5 +1,14 @@
-import type { Database } from "bun:sqlite";
-import { copyFileSync, existsSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import {
+  copyFileSync,
+  existsSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { getEnv } from "../utils/env";
 import { logger } from "../utils/logger";
@@ -15,7 +24,7 @@ interface Migration {
 // Numbered migrations applied in order. Each runs inside a transaction; the
 // schema_migrations row is inserted in the same transaction. Re-running the
 // app is a no-op for already-applied versions.
-const MIGRATIONS: Migration[] = [
+export const MIGRATIONS: Migration[] = [
   {
     version: 1,
     name: "initial_schema",
@@ -1244,9 +1253,1028 @@ const MIGRATIONS: Migration[] = [
       );
     },
   },
+  {
+    version: 40,
+    name: "user_session_version",
+    up: (db) => {
+      // Signed into every session JWT (`sv`). Bumping it on a password
+      // change, a reset or a sign-out ends the sessions signed before.
+      addColumnIfMissing(db, "users", "session_version", "INTEGER NOT NULL DEFAULT 0");
+    },
+  },
+  {
+    version: 41,
+    name: "hash_password_reset_tokens",
+    up: (db) => {
+      // Reset links are now looked up by the SHA-256 of their token, so a copy
+      // of the database no longer holds working links. Hash the rows already
+      // there so an outstanding link keeps working until it expires.
+      const rows = db.query("SELECT token FROM password_reset_tokens").all() as { token: string }[];
+      const update = db.prepare("UPDATE password_reset_tokens SET token = ? WHERE token = ?");
+      for (const { token } of rows) {
+        update.run(createHash("sha256").update(token).digest("hex"), token);
+      }
+    },
+  },
+  {
+    version: 42,
+    name: "reminder_rule_view_condition",
+    up: (db) => {
+      // A reminder rule can target only invoices the client has not opened
+      // yet, or only those they have opened (read receipts), so the wording
+      // can match. 'any' keeps every existing rule as it was.
+      addColumnIfMissing(db, "reminder_rules", "view_condition", "TEXT NOT NULL DEFAULT 'any'");
+    },
+  },
+  {
+    version: 43,
+    name: "sepa_direct_debit",
+    up: (db) => {
+      // A saved method is a card or a SEPA Direct Debit mandate.
+      addColumnIfMissing(
+        db,
+        "customer_payment_methods",
+        "method_type",
+        "TEXT NOT NULL DEFAULT 'card'",
+      );
+      // A bank debit takes days to settle. Until Stripe reports the outcome
+      // the invoice shows the payment as processing, and is not paid yet.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS processing_payments (
+          reference TEXT PRIMARY KEY,
+          invoice_id TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+          gateway TEXT NOT NULL,
+          method_type TEXT NOT NULL,
+          amount REAL NOT NULL,
+          currency TEXT NOT NULL,
+          source TEXT NOT NULL,
+          created_at TEXT DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_processing_payments_invoice ON processing_payments(invoice_id);
+      `);
+    },
+  },
+  {
+    version: 44,
+    name: "quote_service_date_and_tags",
+    up: (db) => {
+      // Quotes take the options invoices have, so converting one carries them
+      // over: the date of supply (see v35) and tags. prices_include_tax is
+      // there since v4.
+      addColumnIfMissing(db, "quotes", "service_date", "TEXT");
+      addColumnIfMissing(db, "quotes", "service_period_start", "TEXT");
+      addColumnIfMissing(db, "quotes", "service_period_end", "TEXT");
+      // Tags may sit on quotes too. SQLite cannot change a CHECK constraint,
+      // so item_tags is rebuilt with the wider one.
+      db.exec(`
+        CREATE TABLE item_tags_new (
+          tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+          item_id TEXT NOT NULL,
+          item_type TEXT NOT NULL CHECK(item_type IN ('invoice', 'customer', 'quote')),
+          PRIMARY KEY (tag_id, item_id, item_type)
+        );
+        INSERT INTO item_tags_new (tag_id, item_id, item_type)
+          SELECT tag_id, item_id, item_type FROM item_tags;
+        DROP TABLE item_tags;
+        ALTER TABLE item_tags_new RENAME TO item_tags;
+        CREATE INDEX IF NOT EXISTS idx_item_tags_item ON item_tags(item_id, item_type);
+        CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_id);
+      `);
+    },
+  },
+  {
+    version: 45,
+    name: "default_tax_from_rate",
+    up: (db) => {
+      // The default tax was two things: a typed rate in settings
+      // (default_tax_rate, read only by the mobile app) and the tax definition
+      // marked is_default (used by the web forms). The marked definition is
+      // now the only one, and the settings API repeats its rate. Where none
+      // is marked, mark the first active one with the typed rate, so neither
+      // app loses its default.
+      if (db.query("SELECT 1 FROM tax_definitions WHERE is_default = 1").get()) return;
+      const row = db.query("SELECT value FROM settings WHERE key = 'default_tax_rate'").get() as {
+        value: string;
+      } | null;
+      const rate = Number(row?.value);
+      if (!row || !Number.isFinite(rate) || rate <= 0) return;
+      db.run(
+        `UPDATE tax_definitions SET is_default = 1 WHERE id = (
+           SELECT id FROM tax_definitions WHERE rate = ? AND is_active = 1 ORDER BY name LIMIT 1
+         )`,
+        [rate],
+      );
+    },
+  },
+  {
+    version: 46,
+    name: "date_format_settings_tokens",
+    up: (db) => {
+      // Onboarding saved date formats with lowercase tokens (dd/MM/yyyy),
+      // which the Settings list doesn't offer, so Settings showed YYYY-MM-DD
+      // while documents printed 31/12/2026. Store them the way Settings does.
+      db.run(
+        `UPDATE settings SET value = REPLACE(REPLACE(value, 'dd', 'DD'), 'yyyy', 'YYYY')
+         WHERE key = 'date_format'
+           AND value IN ('dd.MM.yyyy', 'dd/MM/yyyy', 'dd-MM-yyyy', 'MM/dd/yyyy', 'yyyy-MM-dd')`,
+      );
+    },
+  },
+  {
+    version: 47,
+    name: "customer_contact_person",
+    up: (db) => {
+      // Who to address at a customer that is a company. The name stays the
+      // company's; this prints under it on invoices and quotes.
+      addColumnIfMissing(db, "customers", "contact_person", "TEXT");
+    },
+  },
+  {
+    version: 48,
+    name: "combined_taxes",
+    up: (db) => {
+      // A tax definition can combine others, such as Quebec's GST and QST: its
+      // rate is their sum, each part is worked out on the line amount and
+      // shown as its own tax row. A line with a combined tax keeps a copy of
+      // its parts, as tax_rate keeps the rate, so a later edit of the tax
+      // doesn't change issued documents. Lines with one tax get no rows here.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS tax_group_components (
+          group_id TEXT NOT NULL REFERENCES tax_definitions(id) ON DELETE CASCADE,
+          component_id TEXT NOT NULL REFERENCES tax_definitions(id),
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (group_id, component_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_tax_group_components_component
+          ON tax_group_components(component_id);
+
+        CREATE TABLE IF NOT EXISTS invoice_item_taxes (
+          id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
+          invoice_item_id TEXT NOT NULL REFERENCES invoice_items(id) ON DELETE CASCADE,
+          tax_definition_id TEXT,
+          tax_name TEXT NOT NULL,
+          tax_rate REAL NOT NULL,
+          category_code TEXT DEFAULT 'S',
+          taxable_amount REAL NOT NULL DEFAULT 0,
+          tax_amount REAL NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_invoice_item_taxes_item ON invoice_item_taxes(invoice_item_id);
+
+        CREATE TABLE IF NOT EXISTS quote_item_taxes (
+          id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
+          quote_item_id TEXT NOT NULL REFERENCES quote_items(id) ON DELETE CASCADE,
+          tax_definition_id TEXT,
+          tax_name TEXT NOT NULL,
+          tax_rate REAL NOT NULL,
+          category_code TEXT DEFAULT 'S',
+          taxable_amount REAL NOT NULL DEFAULT 0,
+          tax_amount REAL NOT NULL DEFAULT 0,
+          sort_order INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_quote_item_taxes_item ON quote_item_taxes(quote_item_id);
+      `);
+      // invoice_item_taxes has existed unused since version 3.
+      addColumnIfMissing(db, "invoice_item_taxes", "sort_order", "INTEGER NOT NULL DEFAULT 0");
+    },
+  },
+  {
+    version: 49,
+    name: "quarterly_schedules_to_monthly",
+    up: (db) => {
+      // The sample data had a schedule with the frequency "quarterly", which
+      // the scheduler doesn't know: its next run never moved, so once it was
+      // due, every pass made one more invoice.
+      db.run(
+        `UPDATE recurring_invoices SET frequency = 'monthly', interval_value = interval_value * 3
+         WHERE frequency = 'quarterly'`,
+      );
+    },
+  },
+  {
+    version: 50,
+    name: "invoice_recipients",
+    up: (db) => {
+      // A customer's other addresses (its departments), and the ones an invoice
+      // goes to. Both are lists with commas between the addresses. An invoice
+      // without a list goes to the customer's main address.
+      addColumnIfMissing(db, "customers", "extra_emails", "TEXT");
+      addColumnIfMissing(db, "invoices", "email_to", "TEXT");
+    },
+  },
+  {
+    version: 51,
+    name: "automatic_statements",
+    up: (db) => {
+      // Statements that go out on a schedule: a customer can be left out of it,
+      // and every statement sent, by the schedule or by hand, leaves a row. The
+      // schedule writes its row before it sends, and the unique index gives a
+      // customer one per period, so a second run finds it and sends nothing.
+      addColumnIfMissing(db, "customers", "statement_auto", "INTEGER NOT NULL DEFAULT 1");
+      // Which of the customer's addresses statements go to, as a list like
+      // invoices.email_to; NULL means the main one.
+      addColumnIfMissing(db, "customers", "statement_to", "TEXT");
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS statement_log (
+          id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
+          customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK(kind IN ('auto', 'manual')),
+          period_from TEXT NOT NULL,
+          period_to TEXT NOT NULL,
+          sent_to TEXT NOT NULL,
+          status TEXT NOT NULL CHECK(status IN ('sending', 'sent', 'failed')),
+          attempts INTEGER NOT NULL DEFAULT 1,
+          error TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          sent_at TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_statement_log_auto
+          ON statement_log(customer_id, period_from, period_to) WHERE kind = 'auto';
+        CREATE INDEX IF NOT EXISTS idx_statement_log_customer
+          ON statement_log(customer_id, period_from, period_to);
+      `);
+    },
+  },
+  {
+    version: 52,
+    name: "payment_confirmations",
+    up: (db) => {
+      // The email that tells a customer a payment arrived. Its row is written
+      // before the email goes out, and a payment has one, so the same payment
+      // reported twice never sends two. created_at is when the latest try began.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS payment_confirmations (
+          payment_id TEXT PRIMARY KEY REFERENCES payments(id) ON DELETE CASCADE,
+          status TEXT NOT NULL CHECK(status IN ('sending', 'sent', 'failed')),
+          sent_to TEXT,
+          error TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          sent_at TEXT
+        );
+      `);
+      // When a charge that was left processing went through, such as a SEPA
+      // debit. NULL for one that succeeded at once.
+      addColumnIfMissing(db, "auto_bill_attempts", "settled_at", "TEXT");
+    },
+  },
+  {
+    version: 53,
+    name: "quote_reminders",
+    up: (db) => {
+      // When a quote last went to the customer, and the To and CC addresses of
+      // that email; NULL addresses mean it was marked as sent without one.
+      // Until now only the activity log knew when, so open quotes get it from there.
+      addColumnIfMissing(db, "quotes", "sent_at", "TEXT");
+      addColumnIfMissing(db, "quotes", "sent_to", "TEXT");
+      db.exec(`
+        UPDATE quotes SET sent_at = (
+          SELECT MAX(a.created_at) FROM activity_log a
+          WHERE a.resource_type = 'quote' AND a.action = 'sent' AND a.resource_id = quotes.id)
+        WHERE status = 'sent' AND sent_at IS NULL;
+      `);
+      // A rule reminds about invoices or about quotes. Quote reminders have
+      // their own log, because reminder_log points at invoices. Its row is
+      // written before the email goes out, and for_date is the day the rule
+      // counts from: a quote sent again on another day can be followed up again.
+      addColumnIfMissing(db, "reminder_rules", "target", "TEXT NOT NULL DEFAULT 'invoice'");
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS quote_reminder_log (
+          id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
+          quote_id TEXT NOT NULL REFERENCES quotes(id) ON DELETE CASCADE,
+          rule_id TEXT NOT NULL REFERENCES reminder_rules(id) ON DELETE CASCADE,
+          for_date TEXT NOT NULL,
+          sent_to TEXT NOT NULL,
+          status TEXT NOT NULL CHECK(status IN ('sending', 'sent', 'failed')),
+          attempts INTEGER NOT NULL DEFAULT 1,
+          error TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          sent_at TEXT,
+          UNIQUE(quote_id, rule_id, for_date)
+        );
+      `);
+    },
+  },
+  {
+    version: 54,
+    name: "write_offs_and_disputes",
+    up: (db) => {
+      // What the business gave up on: "small_difference" settles the invoice,
+      // "bad_debt" is still owed. The amount is in the invoice's currency, and
+      // the server works it out.
+      addColumnIfMissing(db, "invoices", "write_off_kind", "TEXT");
+      addColumnIfMissing(db, "invoices", "written_off_at", "TEXT");
+      addColumnIfMissing(db, "invoices", "written_off_amount", "REAL NOT NULL DEFAULT 0");
+      addColumnIfMissing(db, "invoices", "write_off_note", "TEXT");
+      // Since when the customer contests the invoice, NULL when they don't.
+      addColumnIfMissing(db, "invoices", "disputed_at", "TEXT");
+      addColumnIfMissing(db, "invoices", "dispute_note", "TEXT");
+    },
+  },
+  {
+    version: 55,
+    name: "invoice_files",
+    up: (db) => {
+      // The files of an invoice, in the database like the expense receipts.
+      // The same bytes are stored once however many invoices carry them, as
+      // the invoices of a recurring one do; the last row using them takes
+      // them along (services/invoice-attachment.service.ts).
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS stored_files (
+          sha256 TEXT PRIMARY KEY,
+          content_type TEXT NOT NULL,
+          size INTEGER NOT NULL,
+          content BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS document_attachments (
+          id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
+          document_type TEXT NOT NULL,
+          document_id TEXT NOT NULL,
+          file_sha256 TEXT NOT NULL REFERENCES stored_files(sha256),
+          file_name TEXT NOT NULL,
+          for_customer INTEGER NOT NULL DEFAULT 1,
+          created_by TEXT,
+          created_at TEXT DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_document_attachments_document
+          ON document_attachments(document_type, document_id);
+        CREATE INDEX IF NOT EXISTS idx_document_attachments_file
+          ON document_attachments(file_sha256);
+      `);
+    },
+  },
+  {
+    version: 56,
+    name: "two_factor",
+    up: (db) => {
+      // Codes from an authenticator app (services/two-factor.service.ts). The
+      // app's key is encrypted; recovery codes and challenges are kept as
+      // their SHA-256. enabled_at is null until the first code was confirmed.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS user_two_factor (
+          user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+          secret TEXT NOT NULL,
+          enabled_at TEXT,
+          last_used_step INTEGER,
+          failed_count INTEGER NOT NULL DEFAULT 0,
+          lock_count INTEGER NOT NULL DEFAULT 0,
+          locked_until TEXT,
+          created_at TEXT DEFAULT (datetime('now'))
+        );
+        CREATE TABLE IF NOT EXISTS user_recovery_codes (
+          id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          code_hash TEXT NOT NULL,
+          used_at TEXT,
+          created_at TEXT DEFAULT (datetime('now')),
+          UNIQUE(user_id, code_hash)
+        );
+        CREATE TABLE IF NOT EXISTS login_challenges (
+          token_hash TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          session_version INTEGER NOT NULL,
+          failed_count INTEGER NOT NULL DEFAULT 0,
+          expires_at TEXT NOT NULL,
+          created_at TEXT DEFAULT (datetime('now'))
+        );
+      `);
+    },
+  },
+  {
+    version: 57,
+    name: "search_index_only_on_text_changes",
+    up: (db) => {
+      // Finding a row's old entry reads the whole search index, and every
+      // payment, status change and view of an invoice did that. Now only a
+      // change to the text that is searched does.
+      if (!tableExists(db, "search_index")) return;
+      const texts = {
+        customer: ["name", "email", "notes"],
+        product: ["name", "description", "sku"],
+        invoice: ["invoice_number", "notes", "payment_terms"],
+      };
+      for (const [kind, columns] of Object.entries(texts)) {
+        const body = columns.map((column) => `COALESCE(NEW.${column}, '')`).join(" || ' ' || ");
+        db.exec(`
+          DROP TRIGGER IF EXISTS ${kind}s_fts_update;
+          CREATE TRIGGER ${kind}s_fts_update AFTER UPDATE OF ${columns.join(", ")} ON ${kind}s BEGIN
+            DELETE FROM search_index WHERE kind = '${kind}' AND id = OLD.id;
+            INSERT INTO search_index(kind, id, body) VALUES ('${kind}', NEW.id, ${body});
+          END;
+        `);
+      }
+    },
+  },
+  {
+    version: 58,
+    name: "credit_note_refunds",
+    up: (db) => {
+      // What went back to the customer for a credit note, in its currency, and
+      // on which day. Marking one as paid kept neither until now.
+      addColumnIfMissing(db, "invoices", "refunded_amount", "REAL NOT NULL DEFAULT 0");
+      addColumnIfMissing(db, "invoices", "refunded_on", "TEXT");
+
+      // So the paid ones get what the customer had too much when they were marked
+      // as paid: what their invoice did not need, as far as other credit notes
+      // did not pay it back. Money and credit notes that came in later are still
+      // the customer's credit, and what was used on another invoice later did not
+      // go back. The day is that of a payment on the credit note, or the one it
+      // was marked as paid on.
+      const notes = db
+        .query(
+          `SELECT *, MAX(issue_date, COALESCE(paid_on, date(moment))) AS day FROM (
+             SELECT n.id, n.customer_id, n.reference_invoice_id AS invoice_id, -n.total AS total,
+                    COALESCE(NULLIF(n.exchange_rate, 0), 1) AS rate, n.issue_date, n.rowid AS position,
+                    (SELECT MAX(date(p.payment_date)) FROM payments p WHERE p.invoice_id = n.id) AS paid_on,
+                    MAX(datetime(n.created_at), datetime(COALESCE(
+                      (SELECT MAX(a.created_at) FROM activity_log a
+                       WHERE a.resource_type = 'invoice' AND a.action = 'paid' AND a.resource_id = n.id),
+                      (SELECT MAX(p.created_at) FROM payments p WHERE p.invoice_id = n.id),
+                      n.updated_at))) AS moment
+             FROM invoices n
+             WHERE n.type = 'credit_note' AND n.status IN ('paid', 'complete')
+               AND n.deleted_at IS NULL)
+           ORDER BY moment, issue_date, position`,
+        )
+        .all() as {
+        id: string;
+        customer_id: string;
+        invoice_id: string | null;
+        total: number;
+        rate: number;
+        moment: string;
+        day: string;
+      }[];
+      const save = db.query(
+        "UPDATE invoices SET refunded_amount = ?, refunded_on = ? WHERE id = ?",
+      );
+      for (const [customerId, itsNotes] of Map.groupBy(notes, (note) => note.customer_id)) {
+        // A voided document counts until it was voided, which is not always in the log.
+        const documents = db
+          .query(
+            `SELECT i.id, i.type, i.reference_invoice_id AS invoice_id, i.total,
+                    COALESCE(NULLIF(i.exchange_rate, 0), 1) AS rate,
+                    COALESCE(i.cash_discount_applied, 0) AS discount,
+                    datetime(i.created_at) AS since, datetime(i.deleted_at) AS deleted,
+                    IIF(i.status = 'voided', datetime(COALESCE(
+                      (SELECT MAX(a.created_at) FROM activity_log a
+                       WHERE a.resource_type = 'invoice' AND a.action = 'voided' AND a.resource_id = i.id),
+                      i.updated_at)), NULL) AS voided
+             FROM invoices i WHERE i.customer_id = ? AND i.status != 'draft'`,
+          )
+          .all(customerId) as {
+          id: string;
+          type: string | null;
+          invoice_id: string | null;
+          total: number;
+          rate: number;
+          discount: number;
+          since: string | null;
+          deleted: string | null;
+          voided: string | null;
+        }[];
+        const payments = db
+          .query(
+            `SELECT p.invoice_id, p.amount, p.method IS 'credit' AS by_credit, datetime(p.created_at) AS since
+             FROM payments p JOIN invoices i ON i.id = p.invoice_id
+             WHERE i.customer_id = ? AND i.type IS NOT 'credit_note'
+             ORDER BY p.payment_date, p.rowid`,
+          )
+          .all(customerId) as {
+          invoice_id: string;
+          amount: number;
+          by_credit: number;
+          since: string | null;
+        }[];
+        const until = (at: string | null, moment: string) => at !== null && at <= moment;
+
+        /** What each invoice had too much at a moment, all credit there was, and what was used of it. */
+        const at = (moment: string) => {
+          const there = documents.filter(
+            (doc) =>
+              (doc.since === null || until(doc.since, moment)) &&
+              !until(doc.deleted, moment) &&
+              !until(doc.voided, moment),
+          );
+          const invoices = new Map(
+            there
+              .filter((doc) => doc.type !== "credit_note")
+              .map((doc) => [doc.id, { ...doc, paid: 0, credited: 0, discounted: false }]),
+          );
+          let credit = 0;
+          let used = 0;
+          for (const doc of there) {
+            if (doc.type !== "credit_note") continue;
+            const invoice = invoices.get(doc.invoice_id ?? "");
+            if (invoice) invoice.credited -= doc.total;
+            else credit -= doc.total * doc.rate;
+          }
+          for (const payment of payments) {
+            const invoice = invoices.get(payment.invoice_id);
+            if (!invoice) continue;
+            // The early-payment discount came with the latest payment.
+            invoice.discounted = payment.since === null || until(payment.since, moment);
+            if (!invoice.discounted) continue;
+            invoice.paid += payment.amount;
+            if (payment.by_credit) used += payment.amount * invoice.rate;
+          }
+          const tooMuch = new Map<string, number>();
+          for (const { id, total, rate, paid, credited, ...invoice } of invoices.values()) {
+            const discount = invoice.discounted ? invoice.discount : 0;
+            // What the credit notes take back of a discount is no credit.
+            const takenBack = Math.max(0, Math.min(discount, discount + credited - total));
+            const more = paid + credited + discount - takenBack - total;
+            tooMuch.set(id, more);
+            credit += Math.max(0, more) * rate;
+          }
+          return { tooMuch, credit, used };
+        };
+
+        const now = at("9999");
+        /** What the credit notes before paid back, by their invoice and in all, the latter in the base currency. */
+        const wentBack = new Map<string, number>();
+        let allWentBack = 0;
+        for (const { id, invoice_id, total, rate, moment, day } of itsNotes) {
+          const then = at(moment);
+          // Credit used later is what came in later first.
+          const usedLater = now.used - then.used - Math.max(0, now.credit - then.credit);
+          const free = then.credit - then.used - Math.max(0, usedLater) - allWentBack;
+          const ofInvoice = invoice_id ? then.tooMuch.get(invoice_id) : undefined;
+          const before = (invoice_id && wentBack.get(invoice_id)) || 0;
+          const tooMuch = ofInvoice === undefined ? total : ofInvoice - before;
+          const amount = Math.round(Math.min(total, tooMuch, free / rate) * 100) / 100;
+          if (!(amount > 0)) continue;
+          save.run(amount, day, id);
+          if (invoice_id) wentBack.set(invoice_id, before + amount);
+          allWentBack += amount * rate;
+        }
+      }
+    },
+  },
+  {
+    version: 59,
+    name: "user_language",
+    up: (db) => {
+      // The language a user picked for the app, so it follows them to another
+      // browser or device. NULL until they pick one.
+      addColumnIfMissing(db, "users", "language", "TEXT");
+    },
+  },
+  {
+    version: 60,
+    name: "customer_invoice_number_start",
+    up: (db) => {
+      // Where a customer's own invoice sequence goes on, stored as the number
+      // it makes, like the invoice_number_start setting. Only for a pattern
+      // with {CUSTOMER} before {SEQ}.
+      addColumnIfMissing(db, "customers", "invoice_number_start", "TEXT");
+    },
+  },
+  {
+    version: 61,
+    name: "late_fee_lines",
+    up: (db) => {
+      // Marks the lines that late fees added, so a copy of the invoice leaves
+      // them out. Until now only their text told them apart, and the activity
+      // log has an entry for every invoice that got one.
+      addColumnIfMissing(db, "invoice_items", "is_late_fee", "INTEGER NOT NULL DEFAULT 0");
+      db.exec(`
+        UPDATE invoice_items SET is_late_fee = 1
+        WHERE product_id IS NULL AND tax_id IS NULL
+          AND description IN ('Late payment fee', 'Gecikme ücreti', 'Recargo por demora',
+                              'Verzugsgebühr', 'Pénalité de retard')
+          AND invoice_id IN (
+            SELECT resource_id FROM activity_log
+            WHERE resource_type = 'invoice' AND action = 'late_fee');
+      `);
+    },
+  },
+  {
+    version: 62,
+    name: "invoice_tax_rounding",
+    up: (db) => {
+      // How the invoice's tax was rounded: 'line' for every invoice from before
+      // this column, 'rate' for new ones (see TaxRounding). A credit note
+      // follows its invoice, so it reverses exactly what was charged.
+      addColumnIfMissing(db, "invoices", "tax_rounding", "TEXT NOT NULL DEFAULT 'line'");
+    },
+  },
+  {
+    version: 63,
+    name: "language_of_issued_documents",
+    up: (db) => {
+      // The language a document went out in, so it stays the same when the
+      // customer's or the workspace's changes later. NULL until then. 'none'
+      // is for what went out before documents had a language: it keeps the
+      // words of its template (see documentLocale). issued_locale_is_region is
+      // 1 when it was the workspace's, because neither the document nor the
+      // customer had one: a template can have its own language for those.
+      for (const table of ["invoices", "quotes"]) {
+        addColumnIfMissing(db, table, "issued_locale", "TEXT");
+        addColumnIfMissing(db, table, "issued_locale_is_region", "INTEGER NOT NULL DEFAULT 0");
+      }
+      db.exec(`
+        UPDATE invoices SET issued_locale = 'none' WHERE status <> 'draft' AND issued_locale IS NULL;
+        UPDATE quotes SET issued_locale = 'none'
+        WHERE (status <> 'draft' OR is_published = 1) AND issued_locale IS NULL;
+      `);
+
+      // Triggers, because documents go out in many places: sending, marking,
+      // publishing, an answered quote, every import.
+      const issued = {
+        invoices: { when: "NEW.status <> 'draft'", columns: "status" },
+        quotes: {
+          when: "(NEW.status <> 'draft' OR NEW.is_published = 1)",
+          columns: "status, is_published, issued_locale",
+        },
+      };
+      for (const [table, { when, columns }] of Object.entries(issued)) {
+        for (const [name, event] of [
+          ["insert", "INSERT"],
+          ["update", `UPDATE OF ${columns}`],
+        ]) {
+          db.exec(`
+            CREATE TRIGGER IF NOT EXISTS ${table}_issued_locale_${name} AFTER ${event} ON ${table}
+            WHEN NEW.issued_locale IS NULL AND ${when} BEGIN
+              UPDATE ${table} SET issued_locale = COALESCE(
+                NULLIF(NEW.locale, ''),
+                (SELECT NULLIF(language, '') FROM customers WHERE id = NEW.customer_id),
+                (SELECT NULLIF(value, '') FROM settings WHERE key = 'locale'),
+                'en-US'
+              ),
+              issued_locale_is_region = COALESCE(NEW.locale, '') = '' AND NOT EXISTS (
+                SELECT 1 FROM customers WHERE id = NEW.customer_id AND language <> ''
+              ) WHERE id = NEW.id;
+            END;
+          `);
+        }
+      }
+    },
+  },
+  {
+    version: 64,
+    name: "recurring_copies_cash_discount",
+    up: (db) => {
+      // Until now a schedule left out the early-payment discount of the invoice
+      // it repeats. One from before stays that way until someone saves it, so
+      // no customer is offered a discount nobody decided on. New and saved
+      // ones have 1.
+      addColumnIfMissing(
+        db,
+        "recurring_invoices",
+        "copies_cash_discount",
+        "INTEGER NOT NULL DEFAULT 0",
+      );
+    },
+  },
+  {
+    version: 65,
+    name: "early_payment_discount_offer",
+    up: (db) => {
+      // The early-payment discount an invoice offers its customer, stored when
+      // it is issued (see discount-offer.ts): the last day, and what is open
+      // with and without it. NULL for no offer, which goes for every invoice
+      // from before: none of them told the customer about one.
+      addColumnIfMissing(db, "invoices", "discount_offer_until", "TEXT");
+      addColumnIfMissing(db, "invoices", "discount_offer_full", "REAL");
+      addColumnIfMissing(db, "invoices", "discount_offer_reduced", "REAL");
+    },
+  },
+  {
+    version: 66,
+    name: "line_kinds",
+    up: (db) => {
+      // What a line is (see line-kinds.ts). Every line so far is an item. The
+      // others have no quantity, price or tax, so sums over lines stay right.
+      for (const table of ["invoice_items", "quote_items"]) {
+        addColumnIfMissing(db, table, "kind", "TEXT NOT NULL DEFAULT 'item'");
+      }
+    },
+  },
+  {
+    version: 67,
+    name: "markdown_in_documents",
+    up: (db) => {
+      // Whether the texts of a document are read as Markdown. It takes the
+      // setting when it goes out and keeps it, like its language (see 59).
+      // NULL until then, 0 for what went out before there was a setting.
+      const issued = {
+        invoices: { when: "status <> 'draft'", columns: "status" },
+        quotes: {
+          when: "(status <> 'draft' OR is_published = 1)",
+          columns: "status, is_published, markdown",
+        },
+      };
+      for (const [table, { when, columns }] of Object.entries(issued)) {
+        addColumnIfMissing(db, table, "markdown", "INTEGER");
+        db.exec(`UPDATE ${table} SET markdown = 0 WHERE ${when} AND markdown IS NULL`);
+        for (const [name, event] of [
+          ["insert", "INSERT"],
+          ["update", `UPDATE OF ${columns}`],
+        ]) {
+          db.exec(`
+            CREATE TRIGGER IF NOT EXISTS ${table}_markdown_${name} AFTER ${event} ON ${table}
+            WHEN NEW.markdown IS NULL AND ${when.replace(/status|is_published/g, "NEW.$&")} BEGIN
+              UPDATE ${table} SET markdown = EXISTS (
+                SELECT 1 FROM settings WHERE key = 'markdown_enabled' AND value = 'true'
+              ) WHERE id = NEW.id;
+            END;
+          `);
+        }
+      }
+    },
+  },
+  {
+    version: 68,
+    name: "custom_fields",
+    up: (db) => {
+      // Fields of the business's own on customers, documents and lines. A record
+      // stores its values as a list, each with the label and type of its field.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS custom_fields (
+          id TEXT PRIMARY KEY,
+          place TEXT NOT NULL,
+          key TEXT NOT NULL,
+          label TEXT NOT NULL,
+          type TEXT NOT NULL,
+          options TEXT,
+          old_options TEXT,
+          required INTEGER NOT NULL DEFAULT 0,
+          show_on_documents INTEGER NOT NULL DEFAULT 1,
+          position INTEGER NOT NULL DEFAULT 0,
+          archived_at TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          UNIQUE(place, key)
+        );
+      `);
+      for (const table of ["customers", "invoices", "quotes", "invoice_items", "quote_items"]) {
+        addColumnIfMissing(db, table, "custom_values", "TEXT");
+      }
+
+      // The fields of the customer as they were when a document went out. A draft
+      // prints those the customer has now, and what is out already prints none.
+      const issued = {
+        invoices: { when: "status <> 'draft'", columns: "status" },
+        quotes: {
+          when: "(status <> 'draft' OR is_published = 1)",
+          columns: "status, is_published, customer_fields",
+        },
+      };
+      for (const [table, { when, columns }] of Object.entries(issued)) {
+        addColumnIfMissing(db, table, "customer_fields", "TEXT");
+        db.exec(
+          `UPDATE ${table} SET customer_fields = '[]' WHERE ${when} AND customer_fields IS NULL`,
+        );
+        for (const [name, event] of [
+          ["insert", "INSERT"],
+          ["update", `UPDATE OF ${columns}`],
+        ]) {
+          db.exec(`
+            CREATE TRIGGER IF NOT EXISTS ${table}_customer_fields_${name} AFTER ${event} ON ${table}
+            WHEN NEW.customer_fields IS NULL AND ${when.replace(/status|is_published/g, "NEW.$&")} BEGIN
+              UPDATE ${table} SET customer_fields = COALESCE(
+                (SELECT custom_values FROM customers WHERE id = NEW.customer_id), '[]'
+              ) WHERE id = NEW.id;
+            END;
+          `);
+        }
+      }
+    },
+  },
+  {
+    version: 69,
+    name: "webhook_signatures_and_retries",
+    up: (db) => {
+      // What signs a webhook's deliveries. Each one from before gets its own,
+      // which nobody has seen: its owner makes a new one to check signatures.
+      addColumnIfMissing(db, "outgoing_webhooks", "secret", "TEXT");
+      db.exec(
+        "UPDATE outgoing_webhooks SET secret = lower(hex(randomblob(32))) WHERE secret IS NULL",
+      );
+
+      // A delivery is one row now, however many attempts it takes. Those from
+      // before had their one attempt and are not sent again by themselves.
+      addColumnIfMissing(db, "webhook_deliveries", "status", "TEXT NOT NULL DEFAULT 'failed'");
+      addColumnIfMissing(db, "webhook_deliveries", "next_attempt_at", "TEXT");
+      db.exec(`
+        UPDATE webhook_deliveries SET status = 'delivered' WHERE status_code BETWEEN 200 AND 299;
+        CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_pending
+          ON webhook_deliveries(webhook_id) WHERE status = 'pending';
+      `);
+    },
+  },
+  {
+    version: 70,
+    name: "optional_quote_lines",
+    up: (db) => {
+      // An option the customer can take, and whether they took it. No line is
+      // one so far, so every total stays what it is.
+      addColumnIfMissing(db, "quote_items", "is_optional", "INTEGER NOT NULL DEFAULT 0");
+      addColumnIfMissing(db, "quote_items", "is_selected", "INTEGER NOT NULL DEFAULT 0");
+    },
+  },
+  {
+    version: 71,
+    name: "late_fees_by_the_hour",
+    // Nothing to change. Its applied_at is the moment from which on the
+    // scheduler adds late fees (late-fee.service.ts).
+    up: () => {},
+  },
+  {
+    version: 72,
+    name: "refund_method",
+    up: (db) => {
+      // How the money for a credit note went back. NULL where nobody was asked.
+      addColumnIfMissing(db, "invoices", "refund_method", "TEXT");
+    },
+  },
+  {
+    version: 73,
+    name: "invoice_link_taken_back",
+    up: (db) => {
+      // When the business took the public link back. The customer portal opens
+      // an invoice that never had one, but not one that was taken back. An
+      // issued one that has a token and no link counts as such: that it only
+      // got the token in the send dialog is the rarer case.
+      addColumnIfMissing(db, "invoices", "unpublished_at", "TEXT");
+      db.run(
+        `UPDATE invoices SET unpublished_at = COALESCE(updated_at, datetime('now'))
+         WHERE unpublished_at IS NULL AND share_token IS NOT NULL AND is_published = 0
+           AND status NOT IN ('draft', 'voided')`,
+      );
+    },
+  },
+  {
+    version: 74,
+    name: "recurring_expenses",
+    up: (db) => {
+      // What an expense has, except what belongs to one day only: its date, the
+      // exchange rate and the receipt. `run_day` is the day of the month the
+      // schedule started on, which next_run_date loses in a shorter month.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS recurring_expenses (
+          id TEXT PRIMARY KEY,
+          vendor TEXT,
+          category TEXT,
+          description TEXT,
+          amount REAL NOT NULL,
+          tax_id TEXT REFERENCES tax_definitions(id),
+          currency TEXT NOT NULL,
+          customer_id TEXT REFERENCES customers(id),
+          is_billable INTEGER NOT NULL DEFAULT 0,
+          notes TEXT,
+          frequency TEXT NOT NULL,
+          interval_value INTEGER NOT NULL DEFAULT 1,
+          next_run_date TEXT NOT NULL,
+          run_day INTEGER NOT NULL,
+          end_date TEXT,
+          status TEXT NOT NULL DEFAULT 'active',
+          total_generated INTEGER NOT NULL DEFAULT 0,
+          last_generated_at TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_recurring_expenses_due
+          ON recurring_expenses(status, next_run_date);
+      `);
+      addColumnIfMissing(
+        db,
+        "expenses",
+        "recurring_expense_id",
+        "TEXT REFERENCES recurring_expenses(id) ON DELETE SET NULL",
+      );
+      db.exec(
+        "CREATE INDEX IF NOT EXISTS idx_expenses_recurring ON expenses(recurring_expense_id)",
+      );
+    },
+  },
+  {
+    version: 75,
+    name: "expense_mileage",
+    up: (db) => {
+      // An expense with a distance is a mileage one: its amount is the distance
+      // times the rate. All three are null on every other expense.
+      addColumnIfMissing(db, "expenses", "distance", "REAL");
+      addColumnIfMissing(db, "expenses", "distance_unit", "TEXT");
+      addColumnIfMissing(db, "expenses", "distance_rate", "REAL");
+    },
+  },
+  {
+    version: 76,
+    name: "payment_cash_discount",
+    up: (db) => {
+      // The early-payment discount a payment took, so that it has a day of its
+      // own. Until now it went with the latest payment, so that one has it.
+      addColumnIfMissing(db, "payments", "cash_discount", "REAL NOT NULL DEFAULT 0");
+      db.exec(`
+        UPDATE payments SET cash_discount = i.cash_discount_applied
+        FROM invoices i
+        WHERE i.cash_discount_applied > 0 AND payments.rowid = (
+          SELECT p.rowid FROM payments p WHERE p.invoice_id = i.id
+          ORDER BY p.payment_date DESC, p.rowid DESC LIMIT 1)
+      `);
+    },
+  },
+  {
+    version: 77,
+    name: "french_notes",
+    up: (db) => {
+      // What an invoice of a business in France says, stored when it is issued
+      // (see french-notes.ts). NULL on every invoice from before.
+      addColumnIfMissing(db, "invoices", "operation_kind", "TEXT");
+      addColumnIfMissing(db, "invoices", "french_notes", "TEXT");
+    },
+  },
+  {
+    version: 78,
+    name: "payment_groups",
+    up: (db) => {
+      // One payment that covers several invoices is saved as one row per invoice,
+      // and the rows share this id. Payments recorded one at a time have none.
+      addColumnIfMissing(db, "payments", "payment_group_id", "TEXT");
+      db.exec(
+        "CREATE INDEX IF NOT EXISTS idx_payments_group ON payments(payment_group_id) WHERE payment_group_id IS NOT NULL",
+      );
+    },
+  },
+  {
+    version: 79,
+    name: "card_fees",
+    up: (db) => {
+      // The card fee a customer paid on top of a payment, which is no part of
+      // the invoice, and whether only credit cards have it ('credit') or 'all'.
+      addColumnIfMissing(db, "payments", "surcharge_amount", "REAL NOT NULL DEFAULT 0");
+      addColumnIfMissing(db, "payments", "surcharge_cards", "TEXT");
+    },
+  },
+  {
+    version: 80,
+    name: "recurring_run_day",
+    up: (db) => {
+      // The day of the month a schedule started on, which next_run_date loses
+      // in a shorter month. Until now nothing kept it, so the next date has to do.
+      addColumnIfMissing(db, "recurring_invoices", "run_day", "INTEGER");
+      db.exec(`
+        UPDATE recurring_invoices SET run_day = CAST(substr(next_run_date, 9, 2) AS INTEGER)
+        WHERE run_day IS NULL
+      `);
+    },
+  },
+  {
+    version: 81,
+    name: "proforma_invoices",
+    up: (db) => {
+      // A pro forma invoice asks for payment before there is an invoice. It is
+      // kept with the quotes, so that no report or tax figure counts it.
+      addColumnIfMissing(db, "quotes", "kind", "TEXT NOT NULL DEFAULT 'quote'");
+      // The quote a pro forma was made from, which is invoiced along with it.
+      addColumnIfMissing(
+        db,
+        "quotes",
+        "from_quote_id",
+        "TEXT REFERENCES quotes(id) ON DELETE SET NULL",
+      );
+      db.exec(
+        "CREATE INDEX IF NOT EXISTS idx_quotes_from_quote ON quotes(from_quote_id) WHERE from_quote_id IS NOT NULL",
+      );
+    },
+  },
+  {
+    version: 82,
+    name: "user_switches_zero_or_one",
+    up: (db) => {
+      // is_admin and is_active took any number from 0 to 1. Signing in counted
+      // every is_admin but 0 as an owner, whatever the role said, and let nobody
+      // in whose is_active was not 1.
+      const accounts = db
+        .query(
+          `SELECT id, role, is_admin, is_active FROM users
+           WHERE is_admin NOT IN (0, 1) OR is_active NOT IN (0, 1)`,
+        )
+        .all();
+      if (accounts.length === 0) return;
+      // The rows no longer tell once they are changed, so the log keeps what
+      // they were. Without names: a log is read by more people than Users is.
+      logger.warn(
+        { accounts },
+        "Some accounts had a value other than 0 or 1 in is_admin or is_active. Whoever had one in is_admin had an owner's rights. Their role decides now, and an account with one in is_active is switched off",
+      );
+      db.exec(`
+        UPDATE users SET is_admin = (role IS 'Owner') WHERE is_admin NOT IN (0, 1);
+        UPDATE users SET is_active = 0 WHERE is_active NOT IN (0, 1);
+      `);
+    },
+  },
 ];
 
 export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
+
+/** An empty database in memory with the schema that the app had at this migration. */
+export function schemaAtVersion(version: number): Database {
+  const db = new Database(":memory:");
+  for (const migration of MIGRATIONS) {
+    if (migration.version <= version) migration.up(db);
+  }
+  return db;
+}
 
 function addColumnIfMissing(db: Database, table: string, column: string, ddl: string): void {
   const has = db
@@ -1285,41 +2313,60 @@ function backfillExistingDb(db: Database): void {
   }
 }
 
-function backupDatabase(): void {
+/**
+ * Copies the database before an update changes it. The name has the day and the
+ * version the copy holds, and one copy is kept per version: a container that
+ * starts over and over after a failed update can't push out the copy from before
+ * it, however many days that takes.
+ */
+function backupDatabase(version: number): void {
   const dbPath = getEnv().DATABASE_PATH;
 
   if (!existsSync(dbPath)) {
     return;
   }
 
-  const stats = statSync(dbPath);
-  if (stats.size === 0) {
-    return;
+  const dir = dirname(dbPath);
+  const backupPrefix = `${basename(dbPath)}.backup-`;
+  const suffix = `-schema-${version}`;
+  const backupPath = `${dbPath}.backup-${new Date().toISOString().slice(0, 10)}${suffix}`;
+  // It gets its name when it is complete, so that no cut-off file ever has it.
+  const partPath = `${backupPath}.part`;
+  try {
+    // What a try that was killed has left, on any day.
+    for (const f of readdirSync(dir)) {
+      if (f.startsWith(backupPrefix) && f.endsWith(".part")) rmSync(join(dir, f));
+    }
+    // After a crash the newest changes are still in the -wal file, so they move
+    // into the main one before it is copied. That takes no time after a normal
+    // stop. Something else reading the database keeps them where they are.
+    const checkpoint = getDb().query("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number };
+    if (checkpoint.busy) {
+      getDb().exec(`VACUUM INTO '${partPath.replace(/'/g, "''")}'`);
+    } else {
+      copyFileSync(dbPath, partPath);
+    }
+    renameSync(partPath, backupPath);
+  } catch (err) {
+    // On a full disk the part that fitted takes the last of the space.
+    rmSync(partPath, { force: true });
+    const reason = err instanceof Error ? err.message : String(err);
+    const size = (statSync(dbPath).size / 1024 / 1024).toFixed(1);
+    logger.error(
+      `The copy of the database (${size} MB) from before the update could not be written, so the update did not start and nothing was changed: ${reason}`,
+    );
+    throw err;
   }
-
-  const timestamp = new Date()
-    .toISOString()
-    .replace(/:/g, "-")
-    .replace(/\.\d{3}Z$/, "");
-  const backupPath = `${dbPath}.backup-${timestamp}`;
-  copyFileSync(dbPath, backupPath);
   logger.info({ backupPath }, "Database backup created");
 
-  const dir = dirname(dbPath);
-  const dbName = basename(dbPath);
-  const backupPrefix = `${dbName}.backup-`;
-
-  const backups = readdirSync(dir)
+  const older = readdirSync(dir)
     .filter((f) => f.startsWith(backupPrefix))
-    .sort()
-    .map((f) => join(dir, f));
-
-  if (backups.length > 5) {
-    const toDelete = backups.slice(0, backups.length - 5);
-    for (const old of toDelete) {
-      unlinkSync(old);
-    }
-  }
+    .map((f) => join(dir, f))
+    .filter((f) => f !== join(dir, basename(backupPath)))
+    .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+  const sameVersion = older.filter((f) => f.endsWith(suffix));
+  const others = older.filter((f) => !f.endsWith(suffix));
+  for (const old of [...sameVersion, ...others.slice(4)]) unlinkSync(old);
 }
 
 // Extension point: a deployment that migrates many databases (and manages its
@@ -1332,10 +2379,6 @@ export function setMigrationBackupsEnabled(enabled: boolean): void {
 }
 
 export function runMigrations(): void {
-  if (migrationBackupsEnabled) {
-    backupDatabase();
-  }
-
   const db = getDb();
 
   db.exec(`
@@ -1370,6 +2413,11 @@ export function runMigrations(): void {
   if (pending.length === 0) {
     logger.info({ version: currentVersion }, "Schema migrations up to date");
     return;
+  }
+
+  // A new database has nothing to copy.
+  if (migrationBackupsEnabled && currentVersion > 0) {
+    backupDatabase(currentVersion);
   }
 
   for (const migration of pending) {

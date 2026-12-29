@@ -12,11 +12,13 @@ import {
   filterPlugins,
   footerState,
   loadViewPreference,
+  localizeEntry,
   minutesSince,
   saveViewPreference,
   VIEW_STORAGE_KEY,
   voteToastKey,
 } from "../plugins/catalog";
+import { registerPlugin } from "../plugins/registry";
 
 function entry(over: Partial<CatalogPluginEntry> = {}): CatalogPluginEntry {
   return {
@@ -294,5 +296,49 @@ describe("view preference", () => {
     expect(localStorage.getItem(VIEW_STORAGE_KEY)).toBe("list");
     saveViewPreference("grid");
     expect(loadViewPreference()).toBe("grid");
+  });
+});
+
+describe("localizeEntry", () => {
+  const english: Record<string, string> = {
+    "plugins.catalog_text.time-tracker.tagline": "Track billable hours.",
+    "plugins.catalog_text.time-tracker.description": "Track time against projects.\n\nSecond.",
+  };
+  const german: Record<string, string> = {
+    "plugins.catalog_text.time-tracker.tagline": "Stunden erfassen.",
+    "plugins.catalog_text.time-tracker.description": "Zeiten erfassen.\n\nZweiter.",
+  };
+  const en = (key: string) => english[key] ?? key;
+  const de = (key: string) => german[key] ?? key;
+
+  test("translates the catalog text it was made from, line wraps aside", () => {
+    const out = localizeEntry(
+      entry({ description: "Track time against\nprojects.\n\nSecond.\n" }),
+      de,
+      en,
+    );
+    expect(out.tagline).toBe("Stunden erfassen.");
+    expect(out.description).toBe("Zeiten erfassen.\n\nZweiter.");
+  });
+
+  test("changed catalog text shows as sent rather than a stale translation", () => {
+    const out = localizeEntry(entry({ tagline: "Track billable hours, now with tags." }), de, en);
+    expect(out.tagline).toBe("Track billable hours, now with tags.");
+    expect(out.description).toBe("Body.");
+  });
+
+  test("a plugin without translations is left alone", () => {
+    const other = entry({ id: "unknown", tagline: "Something new." });
+    expect(localizeEntry(other, de, en)).toEqual(other);
+  });
+
+  test("a plugin the catalog does not list yet shows its own name and description", () => {
+    const [nameKey, descriptionKey] = ["bank.name", "bank.description"];
+    registerPlugin({ id: "bank", nameKey, descriptionKey, icon: () => null });
+    const unlisted = entry({ id: "bank", name: "bank", tagline: "", description: "" });
+    expect(localizeEntry(unlisted, (key) => `de ${key}`, en)).toMatchObject({
+      name: "de bank.name",
+      tagline: "de bank.description",
+    });
   });
 });

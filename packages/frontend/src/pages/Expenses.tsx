@@ -1,8 +1,19 @@
-import { Download, Pencil, Plus, Receipt, Search, Trash2, Upload } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import {
+  Download,
+  Paperclip,
+  Pencil,
+  Plus,
+  Receipt,
+  Repeat,
+  SearchX,
+  Trash2,
+  Upload,
+} from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
-import { api } from "@/api/client";
+import { api, type ExpenseCounts, type RecurringExpense } from "@/api/client";
+import { RecurringExpenses } from "@/components/expenses/RecurringExpenses";
 import { BatchActionToolbar } from "@/components/shared/BatchActionToolbar";
 import {
   ColumnVisibilityMenu,
@@ -10,7 +21,19 @@ import {
 } from "@/components/shared/ColumnVisibilityMenu";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { CsvImportDialog } from "@/components/shared/CsvImportDialog";
+import { CustomerCombobox } from "@/components/shared/CustomerCombobox";
+import { DateRangeFilter, useDateRangeLabel } from "@/components/shared/DateRangeFilter";
 import { EmptyState } from "@/components/shared/EmptyState";
+import { activeFilterButtonClass, FilterChip } from "@/components/shared/FilterChip";
+import {
+  FilterChipsBar,
+  ListToolbar,
+  PageAction,
+  PageHeader,
+  SearchField,
+} from "@/components/shared/ListPage";
+import { OverflowTabsList } from "@/components/shared/OverflowTabsList";
+import { MAIN_COLUMN, PhoneLine, WIDE_ONLY, WRAPPED } from "@/components/shared/PhoneRow";
 import {
   SortableColumnHeader,
   type SortState,
@@ -19,26 +42,70 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHeader, TableRow } from "@/components/ui/table";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tabs } from "@/components/ui/tabs";
 import { useCan } from "@/hooks/use-can";
 import { useNewEntityShortcut } from "@/hooks/use-new-entity-shortcut";
+import { useOwnForm } from "@/hooks/use-own-form";
+import { useFormatCount, usePlural } from "@/hooks/use-plural";
 import { useTranslation } from "@/i18n";
 import { formatApiError } from "@/lib/format-api-error";
 import { consumeRowHighlight } from "@/lib/highlight-row";
+import { pageWithRows } from "@/lib/list-page";
+import { formatMileage } from "@/lib/mileage";
 import { isRecordId } from "@/lib/record-id";
 import { cn, formatCurrency, formatDate } from "@/lib/utils";
 import ExpenseForm from "@/pages/ExpenseForm";
 
+// Billable holds every expense to re-bill to a customer; Unbilled the ones not
+// yet on an invoice.
 type BillableFilter = "all" | "billable" | "unbilled";
+const BILLING_TABS: { value: BillableFilter; labelKey: string }[] = [
+  { value: "all", labelKey: "expenses.tab_all" },
+  { value: "billable", labelKey: "expenses.tab_billable" },
+  { value: "unbilled", labelKey: "expenses.tab_unbilled" },
+];
+// The schedules, a list of its own beside the expenses.
+const RECURRING = "recurring";
+const RECURRING_PATH = "/expenses/recurring";
+
+/** The list filters other than the tab, as query parameters. */
+function filterParams(
+  search: string,
+  dateRange: { from?: string; to?: string },
+  customerId?: string,
+) {
+  const params: Record<string, string> = {};
+  if (search) params.search = search;
+  if (dateRange.from) params.date_from = dateRange.from;
+  if (dateRange.to) params.date_to = dateRange.to;
+  if (customerId) params.customer_id = customerId;
+  return params;
+}
+
+/** The tab, as query parameters. */
+function tabParams(tab: BillableFilter): Record<string, string> {
+  if (tab === "billable") return { billable: "true" };
+  if (tab === "unbilled") return { billable: "true", billed: "false" };
+  return {};
+}
 
 export default function Expenses() {
   const { t } = useTranslation();
+  const plural = usePlural();
+  const formatCount = useFormatCount();
   const [expenses, setExpenses] = useState<any[]>([]);
   const [total, setTotal] = useState(0);
+  // The tab the rows on screen belong to.
+  const [loadedView, setLoadedView] = useState<BillableFilter | null>(null);
+  const [counts, setCounts] = useState<ExpenseCounts | null>(null);
+  const [countsVersion, setCountsVersion] = useState(0);
+  const [schedules, setSchedules] = useState<RecurringExpense[] | null>(null);
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState("");
+  const [dateRange, setDateRange] = useState<{ from?: string; to?: string }>({});
+  const [customer, setCustomer] = useState<{ id: string; name: string } | null>(null);
+  const customerId = customer?.id;
   const [billable, setBillable] = useState<BillableFilter>("all");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [sort, setSort] = useState<SortState | null>(null);
@@ -56,21 +123,76 @@ export default function Expenses() {
   const canCreate = can("expenses", "create");
   const canEdit = can("expenses", "update");
   const canDelete = can("expenses", "delete");
+  // Re-billing updates the expense and writes an invoice, so it needs both.
+  const canRebill = canEdit && can("invoices", "create");
+  // The check boxes are there for either of the two buttons for ticked rows.
+  const canSelect = canDelete || canRebill;
   const isNew = location.pathname === "/expenses/new";
+  const onRecurring = location.pathname === RECURRING_PATH;
+  const isSchedule = !!id && location.pathname === `${RECURRING_PATH}/${id}`;
   const isForm = isNew || (!!id && isRecordId(id));
+  const { key: formKey, onCreated } = useOwnForm(id);
 
+  // Typing in the search sends a request per key; only the latest one may land.
+  const listRequest = useRef(0);
   const fetchExpenses = useCallback(async () => {
-    const params: Record<string, string> = { page: String(page), limit: "20" };
-    if (search) params.search = search;
-    if (billable !== "all") params.billable = billable === "billable" ? "true" : "false";
-    const res = await api.listExpenses(params);
+    const request = ++listRequest.current;
+    const res = await api.listExpenses({
+      page: String(page),
+      limit: "20",
+      ...filterParams(search, dateRange, customerId),
+      ...tabParams(billable),
+    });
+    if (request !== listRequest.current) return;
+    const shownPage = pageWithRows(page, res.data);
+    if (shownPage !== page) return setPage(shownPage);
     setExpenses(res.data.items);
     setTotal(res.data.total);
-  }, [page, search, billable]);
+    setLoadedView(billable);
+  }, [page, search, dateRange, customerId, billable]);
 
   useEffect(() => {
     if (!isForm) fetchExpenses();
   }, [fetchExpenses, isForm]);
+
+  // The tab numbers follow the other filters, not the tab itself.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: countsVersion asks for a refetch after a change
+  useEffect(() => {
+    if (isForm) return;
+    let cancelled = false;
+    api
+      .getExpenseCounts(filterParams(search, dateRange, customerId))
+      .then((res) => {
+        if (!cancelled) setCounts(res.data);
+      })
+      .catch(() => {
+        // The tabs work without numbers.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isForm, search, dateRange, customerId, countsVersion]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: countsVersion asks for a refetch after a change
+  useEffect(() => {
+    if (isForm) return;
+    let cancelled = false;
+    api
+      .listRecurringExpenses()
+      .then((res) => {
+        if (!cancelled) setSchedules(res.data);
+      })
+      .catch(() => {
+        if (!cancelled) setSchedules([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isForm, countsVersion]);
+  // After a change, the rows and the numbers both need a new look.
+  const refresh = () => {
+    fetchExpenses();
+    setCountsVersion((v) => v + 1);
+  };
 
   const [highlightId, setHighlightId] = useState<string | null>(null);
   useEffect(() => {
@@ -83,7 +205,10 @@ export default function Expenses() {
     }
   }, [isForm]);
 
-  useNewEntityShortcut(() => navigate("/expenses/new"), canCreate && !isForm);
+  const openNew = () => navigate(onRecurring ? "/expenses/new?repeat=1" : "/expenses/new");
+  useNewEntityShortcut(openNew, canCreate && !isForm);
+
+  const { label: dateLabel, active: dateActive } = useDateRangeLabel(dateRange);
 
   const expenseColumns = [
     { key: "expense_date", label: t("expenses.date"), required: true },
@@ -95,15 +220,18 @@ export default function Expenses() {
   ];
   const { isVisible: isColVisible } = useColumnVisibility("inkvoice-cols-expenses");
   const visibleColCount =
-    (canDelete ? 1 : 0) + // checkbox (batch delete is the only batch action)
+    (canSelect ? 1 : 0) + // checkbox
     expenseColumns.filter((c) => isColVisible(c.key)).length +
     (canEdit || canDelete ? 1 : 0); // actions
 
   if (isForm) {
     return (
       <ExpenseForm
-        onSave={() => {
-          navigate("/expenses");
+        key={`${isSchedule ? "schedule" : "expense"} ${formKey}`}
+        onCreated={onCreated}
+        schedule={isSchedule}
+        onSave={(path = "/expenses") => {
+          navigate(path);
           fetchExpenses();
         }}
       />
@@ -136,7 +264,9 @@ export default function Expenses() {
     try {
       await api.deleteExpense(deleteConfirm.id);
       toast.success(t("expenses.expense_deleted"));
-      fetchExpenses();
+      // A tick on it would stop the others from being re-billed.
+      setSelected((ids) => new Set([...ids].filter((x) => x !== deleteConfirm.id)));
+      refresh();
     } catch (err: unknown) {
       toast.error(formatApiError(err, t));
     } finally {
@@ -150,11 +280,10 @@ export default function Expenses() {
     try {
       const res = await api.batchExpenses(Array.from(selected), "delete");
       if (res.data.succeeded > 0)
-        toast.success(t("expenses.batch_deleted", { count: res.data.succeeded }));
-      if (res.data.failed > 0)
-        toast.error(t("expenses.batch_delete_failed", { count: res.data.failed }));
+        toast.success(plural("expenses.batch_deleted", res.data.succeeded));
+      if (res.data.failed > 0) toast.error(plural("expenses.batch_delete_failed", res.data.failed));
       setSelected(new Set());
-      fetchExpenses();
+      refresh();
     } catch (err: unknown) {
       toast.error(formatApiError(err, t));
     } finally {
@@ -163,85 +292,232 @@ export default function Expenses() {
     }
   };
 
+  const handleRebill = async () => {
+    setActionLoading(true);
+    try {
+      const { invoice_ids } = (await api.rebillExpenses(Array.from(selected))).data;
+      toast.success(plural("expenses.rebill_drafts", invoice_ids.length));
+      setSelected(new Set());
+      if (invoice_ids.length === 1) navigate(`/invoices/${invoice_ids[0]}`);
+      else refresh();
+    } catch (err: unknown) {
+      toast.error(formatApiError(err, t));
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const hasFilters = dateActive || !!customer || !!search;
+  // Until this tab's rows arrive, the total on screen is the last tab's.
+  const loaded = loadedView === billable;
+  const clearFilters = () => {
+    setSearch("");
+    setDateRange({});
+    setCustomer(null);
+    setPage(1);
+  };
+  const tabCount = (tab: BillableFilter) => {
+    if (!counts) return undefined;
+    const { not_billable, unbilled, billed } = counts.by_billing;
+    if (tab === "billable") return unbilled + billed;
+    if (tab === "unbilled") return unbilled;
+    return not_billable + unbilled + billed;
+  };
+  const billingTabs = [
+    ...BILLING_TABS.map((tab) => ({
+      value: tab.value as string,
+      label: t(tab.labelKey),
+      count: tabCount(tab.value),
+    })),
+    { value: RECURRING, label: t("expenses.tab_recurring"), count: schedules?.length },
+  ];
+  const currentTab = onRecurring ? RECURRING : billable;
+  const selectTab = (value: string) => {
+    if (value === RECURRING) {
+      setSelected(new Set());
+      navigate(RECURRING_PATH);
+      return;
+    }
+    setBillable(value as BillableFilter);
+    setPage(1);
+    if (onRecurring) navigate("/expenses");
+  };
+
+  const header = (
+    <>
+      <PageHeader
+        title={t("expenses.title")}
+        count={counts ? plural("expenses.expense_count", counts.total) : null}
+      >
+        {canCreate && !onRecurring && (
+          <PageAction
+            variant="outline"
+            icon={Upload}
+            label={t("import.import_button")}
+            onClick={() => setImportOpen(true)}
+          />
+        )}
+        {can("expenses", "export") && !onRecurring && (
+          <PageAction
+            variant="outline"
+            icon={Download}
+            label={t("common.export_csv")}
+            onClick={() =>
+              window.open(
+                api.exportCsvUrl("expenses", {
+                  ...filterParams(search, dateRange, customerId),
+                  ...tabParams(billable),
+                }),
+                "_blank",
+              )
+            }
+          />
+        )}
+        {canCreate && (
+          <PageAction
+            icon={Plus}
+            label={t(onRecurring ? "expenses.add_recurring" : "expenses.add_expense")}
+            title={`${t(onRecurring ? "expenses.add_recurring" : "expenses.add_expense")} (N)`}
+            onClick={openNew}
+          />
+        )}
+      </PageHeader>
+
+      <Tabs value={currentTab} onValueChange={(v) => selectTab(String(v))}>
+        <OverflowTabsList
+          tabs={billingTabs}
+          value={currentTab}
+          onValueChange={selectTab}
+          moreLabel={t("common.more")}
+        />
+      </Tabs>
+    </>
+  );
+
+  if (onRecurring) {
+    return (
+      <div className="space-y-4">
+        {header}
+        <RecurringExpenses schedules={schedules} onChanged={() => setCountsVersion((v) => v + 1)} />
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-bold tracking-tight">{t("expenses.title")}</h1>
-        <div className="flex items-center gap-2">
-          {canCreate && (
-            <Button variant="outline" onClick={() => setImportOpen(true)}>
-              <Upload className="h-4 w-4 mr-2" /> {t("import.import_button")}
-            </Button>
-          )}
-          {can("expenses", "export") && (
-            <Button
-              variant="outline"
-              onClick={() => {
-                const params: Record<string, string> = {};
-                if (search) params.search = search;
-                if (billable !== "all")
-                  params.billable = billable === "billable" ? "true" : "false";
-                window.open(api.exportCsvUrl("expenses", params), "_blank");
-              }}
-            >
-              <Download className="h-4 w-4 mr-2" /> {t("common.export_csv")}
-            </Button>
-          )}
-          {canCreate && (
-            <Button
-              onClick={() => navigate("/expenses/new")}
-              title={`${t("expenses.add_expense")} (N)`}
-            >
-              <Plus className="h-4 w-4 mr-2" /> {t("expenses.add_expense")}
-            </Button>
-          )}
-          <ColumnVisibilityMenu storageKey="inkvoice-cols-expenses" columns={expenseColumns} />
-        </div>
-      </div>
-
-      <div className="flex flex-col sm:flex-row gap-4">
-        <Tabs
-          value={billable}
-          onValueChange={(v) => {
-            setBillable(v as BillableFilter);
-            setPage(1);
-          }}
-        >
-          <TabsList>
-            <TabsTrigger value="all">{t("expenses.tab_all")}</TabsTrigger>
-            <TabsTrigger value="billable">{t("expenses.tab_billable")}</TabsTrigger>
-            <TabsTrigger value="unbilled">{t("expenses.tab_unbilled")}</TabsTrigger>
-          </TabsList>
-        </Tabs>
-        <div className="relative max-w-sm">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-          <Input
-            placeholder={t("expenses.search_placeholder")}
-            aria-label={t("common.search")}
-            value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setPage(1);
-            }}
-            className="pl-9"
-          />
-        </div>
-      </div>
+      {header}
 
       <BatchActionToolbar selectedCount={selected.size} onClear={() => setSelected(new Set())}>
-        <Button size="xs" variant="destructive" onClick={() => setBatchDeleteOpen(true)}>
-          {t("common.delete")}
-        </Button>
+        {canRebill && (
+          <Button size="xs" variant="outline" disabled={actionLoading} onClick={handleRebill}>
+            {t("expenses.rebill")}
+          </Button>
+        )}
+        {canDelete && (
+          <Button size="xs" variant="destructive" onClick={() => setBatchDeleteOpen(true)}>
+            {t("common.delete")}
+          </Button>
+        )}
       </BatchActionToolbar>
 
-      <div className="glass-table-wrapper">
-        <Table stickyFirstColumn>
+      <div className="table-panel">
+        <ListToolbar>
+          <SearchField
+            placeholder={t("expenses.search_placeholder")}
+            value={search}
+            onChange={(value) => {
+              setSearch(value);
+              setPage(1);
+            }}
+          />
+          <DateRangeFilter
+            value={dateRange}
+            onChange={(r) => {
+              setDateRange(r);
+              setPage(1);
+            }}
+            clearInChips
+          />
+          {can("customers", "read") && (
+            <CustomerCombobox
+              value={customerId ?? ""}
+              onChange={(_id, picked) => {
+                setCustomer(picked);
+                setPage(1);
+              }}
+              noneLabel={t("expenses.all_customers")}
+              aria-label={`${t("expenses.customer")}: ${customer?.name ?? t("expenses.all_customers")}`}
+              className={cn(
+                "w-48 max-sm:w-auto max-sm:min-w-36 max-sm:flex-1",
+                customer && activeFilterButtonClass,
+              )}
+            />
+          )}
+          <div className="ml-auto max-sm:hidden">
+            <ColumnVisibilityMenu
+              storageKey="inkvoice-cols-expenses"
+              columns={expenseColumns}
+              iconOnly
+            />
+          </div>
+        </ListToolbar>
+
+        {hasFilters && (
+          <FilterChipsBar
+            onClearAll={clearFilters}
+            summary={
+              counts && loaded
+                ? t("common.shown_of", {
+                    shown: formatCount(total),
+                    total: plural("expenses.expense_count", counts.total),
+                  })
+                : null
+            }
+          >
+            {dateActive && (
+              <FilterChip
+                label={t("expenses.date")}
+                value={dateLabel}
+                removeLabel={t("common.remove_filter", { filter: t("expenses.date") })}
+                onRemove={() => {
+                  setDateRange({});
+                  setPage(1);
+                }}
+              />
+            )}
+            {customer && (
+              <FilterChip
+                label={t("expenses.customer")}
+                value={customer.name}
+                removeLabel={t("common.remove_filter", { filter: t("expenses.customer") })}
+                onRemove={() => {
+                  setCustomer(null);
+                  setPage(1);
+                }}
+              />
+            )}
+            {search && (
+              <FilterChip
+                label={t("common.search")}
+                value={search}
+                removeLabel={t("common.remove_filter", { filter: t("common.search") })}
+                onRemove={() => {
+                  setSearch("");
+                  setPage(1);
+                }}
+              />
+            )}
+          </FilterChipsBar>
+        )}
+
+        <Table>
           <TableHeader>
             <TableRow>
-              {canDelete && (
+              {canSelect && (
                 <TableCell className="w-10" onClick={(e) => e.stopPropagation()}>
                   <Checkbox
                     checked={allSelected}
+                    aria-label={t("common.select_all_rows")}
                     indeterminate={someSelected && !allSelected}
                     onCheckedChange={toggleAll}
                   />
@@ -253,6 +529,7 @@ export default function Expenses() {
                   sortKey="expense_date"
                   currentSort={sort}
                   onSort={handleSort}
+                  className={WIDE_ONLY}
                 />
               )}
               {isColVisible("vendor") && (
@@ -261,6 +538,7 @@ export default function Expenses() {
                   sortKey="vendor"
                   currentSort={sort}
                   onSort={handleSort}
+                  className={MAIN_COLUMN}
                 />
               )}
               {isColVisible("category") && (
@@ -269,6 +547,7 @@ export default function Expenses() {
                   sortKey="category"
                   currentSort={sort}
                   onSort={handleSort}
+                  className={WIDE_ONLY}
                 />
               )}
               {isColVisible("customer") && (
@@ -277,6 +556,7 @@ export default function Expenses() {
                   sortKey="customer_name"
                   currentSort={sort}
                   onSort={handleSort}
+                  className={WIDE_ONLY}
                 />
               )}
               {isColVisible("total") && (
@@ -294,56 +574,112 @@ export default function Expenses() {
                   sortKey="is_billable"
                   currentSort={sort}
                   onSort={handleSort}
+                  className={WIDE_ONLY}
                 />
               )}
               {(canEdit || canDelete) && (
-                <TableCell className="w-[100px] font-medium text-sm text-muted-foreground">
+                <TableCell
+                  className={cn(WIDE_ONLY, "w-[100px] font-medium text-sm text-muted-foreground")}
+                >
                   {t("common.actions")}
                 </TableCell>
               )}
             </TableRow>
           </TableHeader>
           <TableBody>
-            {sorted.length === 0 && (
+            {loaded && sorted.length === 0 && (
               <TableRow>
                 <TableCell colSpan={visibleColCount} className="p-0">
-                  <EmptyState
-                    icon={Receipt}
-                    title={t("expenses.empty_title")}
-                    description={t("expenses.empty_description")}
-                    actionLabel={t("expenses.add_expense")}
-                    onAction={canCreate ? () => navigate("/expenses/new") : undefined}
-                  />
+                  {hasFilters ? (
+                    <EmptyState
+                      icon={SearchX}
+                      title={t("expenses.no_matches_title")}
+                      description={t("expenses.no_matches_filters")}
+                      actionLabel={t("common.clear_all")}
+                      onAction={clearFilters}
+                    />
+                  ) : billable === "billable" ? (
+                    <EmptyState
+                      icon={Receipt}
+                      title={t("expenses.billable_empty_title")}
+                      description={t("expenses.billable_empty_description")}
+                    />
+                  ) : billable === "unbilled" ? (
+                    <EmptyState
+                      icon={Receipt}
+                      title={t("expenses.unbilled_empty_title")}
+                      description={t("expenses.unbilled_empty_description")}
+                    />
+                  ) : (
+                    <EmptyState
+                      icon={Receipt}
+                      title={t("expenses.empty_title")}
+                      description={t("expenses.empty_description")}
+                      actionLabel={t("expenses.add_expense")}
+                      onAction={canCreate ? () => navigate("/expenses/new") : undefined}
+                    />
+                  )}
                 </TableCell>
               </TableRow>
             )}
             {sorted.map((e: any) => (
               <TableRow
                 key={e.id}
+                data-state={selected.has(e.id) ? "selected" : undefined}
                 className={cn(
                   "cursor-pointer hover:bg-accent/50 transition-colors",
                   highlightId === e.id && "row-just-created",
                 )}
                 onClick={() => navigate(`/expenses/${e.id}`)}
               >
-                {canDelete && (
+                {canSelect && (
                   <TableCell className="w-10" onClick={(ev) => ev.stopPropagation()}>
                     <Checkbox
                       checked={selected.has(e.id)}
+                      aria-label={t("common.select_row", {
+                        name: e.vendor || e.description || e.expense_date,
+                      })}
                       onCheckedChange={() => toggleSelect(e.id)}
                     />
                   </TableCell>
                 )}
                 {isColVisible("expense_date") && (
-                  <TableCell className="text-muted-foreground tabular-nums">
+                  <TableCell className={cn(WIDE_ONLY, "text-muted-foreground tabular-nums")}>
                     {formatDate(e.expense_date)}
                   </TableCell>
                 )}
                 {isColVisible("vendor") && (
-                  <TableCell className="font-medium">{e.vendor || "-"}</TableCell>
+                  <TableCell className={cn(MAIN_COLUMN, WRAPPED, "font-medium")}>
+                    {e.vendor || "-"}
+                    {!!e.has_receipt && (
+                      <Paperclip
+                        className="ml-1.5 inline h-3.5 w-3.5 text-muted-foreground"
+                        role="img"
+                        aria-label={t("expenses.has_receipt")}
+                      />
+                    )}
+                    {!!e.recurring_expense_id && (
+                      <Repeat
+                        className="ml-1.5 inline h-3.5 w-3.5 text-muted-foreground"
+                        role="img"
+                        aria-label={t("expenses.is_recurring")}
+                      />
+                    )}
+                    <PhoneLine>
+                      {[
+                        formatDate(e.expense_date),
+                        e.category,
+                        e.customer_name,
+                        e.is_billable &&
+                          t(e.billed_invoice_id ? "expenses.billed" : "expenses.billable"),
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </PhoneLine>
+                  </TableCell>
                 )}
                 {isColVisible("category") && (
-                  <TableCell>
+                  <TableCell className={WIDE_ONLY}>
                     {e.category ? (
                       <Badge variant="secondary">{e.category}</Badge>
                     ) : (
@@ -352,22 +688,29 @@ export default function Expenses() {
                   </TableCell>
                 )}
                 {isColVisible("customer") && (
-                  <TableCell className="text-muted-foreground">{e.customer_name || "-"}</TableCell>
+                  <TableCell className={cn(WIDE_ONLY, WRAPPED, "text-muted-foreground")}>
+                    {e.customer_name || "-"}
+                  </TableCell>
                 )}
                 {isColVisible("total") && (
                   <TableCell className="text-right tabular-nums font-medium">
                     {formatCurrency(e.total, e.currency)}
+                    {!!e.distance && (
+                      <div className="text-xs font-normal text-muted-foreground">
+                        {formatMileage(e, e.currency)}
+                      </div>
+                    )}
                   </TableCell>
                 )}
                 {isColVisible("billable") && (
-                  <TableCell>
+                  <TableCell className={WIDE_ONLY}>
                     {e.is_billable ? (
                       <Badge
                         variant="default"
                         className={
                           e.billed_invoice_id
-                            ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/25"
-                            : "bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/25"
+                            ? "border-transparent bg-success-soft text-success"
+                            : "border-transparent bg-warning-soft text-warning"
                         }
                       >
                         {e.billed_invoice_id ? t("expenses.billed") : t("expenses.billable")}
@@ -378,7 +721,7 @@ export default function Expenses() {
                   </TableCell>
                 )}
                 {(canEdit || canDelete) && (
-                  <TableCell onClick={(ev) => ev.stopPropagation()}>
+                  <TableCell className={WIDE_ONLY} onClick={(ev) => ev.stopPropagation()}>
                     <div className="flex gap-1">
                       {canEdit && (
                         <Button
@@ -449,7 +792,7 @@ export default function Expenses() {
       <ConfirmDialog
         open={batchDeleteOpen}
         onOpenChange={setBatchDeleteOpen}
-        title={t("expenses.batch_delete_title", { count: selected.size })}
+        title={plural("expenses.batch_delete_title", selected.size)}
         description={t("expenses.batch_delete_description")}
         confirmLabel={t("common.delete")}
         variant="destructive"
@@ -461,7 +804,7 @@ export default function Expenses() {
         resource="expenses"
         open={importOpen}
         onOpenChange={setImportOpen}
-        onImported={fetchExpenses}
+        onImported={refresh}
       />
     </div>
   );
