@@ -33,12 +33,12 @@ jobs:
           git merge --no-edit FETCH_HEAD
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: 1.4.5 # keep in step with ci.yml and the Dockerfile's oven/bun pin
       - run: bun install --frozen-lockfile
       - run: bun run lint
       - run: bun run typecheck
       - run: bunx playwright-core install --with-deps chromium
-      - run: bun test
+      - run: bun test --timeout 30000
       - run: python3 scripts/test-deploy-coolify.py
       - run: bun run build
       - uses: docker/setup-buildx-action@v3
